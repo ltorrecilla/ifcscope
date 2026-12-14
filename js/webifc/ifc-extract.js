@@ -21,6 +21,9 @@
 //
 //   ifcExportName(fileName, cfg) -> "<model>_<scope>_<yyyymmdd>.ifc"
 //
+//   deliverIfcFiles(files, cfg, progress) -> { saved, fallback, toProject }
+//     download or project folder; reused by ifc-merge-run.js (one merged file)
+//
 // Console probe (active model):
 //   await __ifcExtractProbe()                     visible elements
 //   await __ifcExtractProbe("selection")          current selection
@@ -28,9 +31,10 @@
 // ============================================================
 
 import { resolveScope } from "./exp-collect.js";
+import { skippedNames, skippedNote } from "./ifc-merge-plan.js";
 import { cdeToast } from "./coo-cde.js";
 
-export const IFC_EXTRACT_RUNNER_BUILD = 2; // 2: runIfcExport (panel), project folder save
+export const IFC_EXTRACT_RUNNER_BUILD = 5; // 5: f.event, own project log entry (Add properties, P21); 4: names skipped models (Visible only, P19 R2); 3: deliverIfcFiles shared with the merged export; 2: runIfcExport (panel), project folder save
 
 export function extractInWorker(bytes, ids, opts = {}, hooks = {}) {
   return new Promise((resolve, reject) => {
@@ -152,7 +156,11 @@ async function saveToProject(ctx, f, cfg) {
   } catch (err) {
     return { reason: err?.readOnly ? "folder is read-only" : (err?.message || String(err)) };
   }
-  ctx.appendEvents?.([{
+  // f.event (Add properties, P21): its own log type and payload
+  const event = f.event
+    ? { type: f.event.type, target: rel, payload: { source: md.path, sourceFingerprint: md.fp?.fp || null, ...f.event.payload } }
+    : null;
+  ctx.appendEvents?.([event || {
     type: "model.extract", target: rel,
     payload: {
       source: md.path,
@@ -163,9 +171,38 @@ async function saveToProject(ctx, f, cfg) {
       storeys: cfg.scope === "storeys" ? cfg.storeys || [] : null,
       classes: Array.isArray(cfg.classes) ? cfg.classes : null,
       options: f.options,
+      // merged export (P19): every model that went into the file
+      ...(f.sources ? { sources: f.sources } : {}),
     },
   }])?.catch?.((e) => console.warn("[ifc-extract] log event failed", e));
   return { rel, name };
+}
+
+// Download, or save next to the source model (f.source) in the project
+// folder with a download fallback. Shared by runIfcExport and the merged
+// export (ifc-merge-run.js). Sets f.rel / f.name on saved files.
+// -> { saved: [rel], fallback: [{ f, reason }], toProject }
+export async function deliverIfcFiles(files, cfg, progress) {
+  const ctx = window.__cdeCtx;
+  const toProject = cfg.ifcDest === "project" && !!ctx;
+  const saved = [], fallback = [];
+  progress(96, toProject ? "Saving to project folder…" : `Downloading ${files.length} file(s)…`);
+  if (toProject) {
+    for (const f of files) {
+      const r = await saveToProject(ctx, f, cfg);
+      if (r.rel) { f.rel = r.rel; f.name = r.name; saved.push(r.rel); }
+      else fallback.push({ f, reason: r.reason });
+    }
+    if (fallback.length) {
+      await downloadAll(fallback.map((x) => x.f));
+      const why = [...new Set(fallback.map((x) => x.reason))].join("; ");
+      cdeToast(`Not saved to the project (${why}). Downloaded instead.`, "warn", 7000);
+    }
+    if (saved.length) cdeToast(`Saved: ${saved.map((r) => r.split("/").pop()).join(", ")}`, "ok");
+  } else {
+    await downloadAll(files);
+  }
+  return { saved, fallback, toProject };
 }
 
 // ─── panel runner ───────────────────────────────────────────────────────────
@@ -176,7 +213,10 @@ export async function runIfcExport(cfg, hooks = {}) {
   const coo = window.__cooModels;
 
   progress(0, "Resolving scope…");
-  const resolved = (await resolveScope(cfg)).filter((r) => r.localIds.length);
+  const scoped = await resolveScope(cfg);
+  const resolved = scoped.filter((r) => r.localIds.length);
+  // chosen models with nothing to export are named in the result (D66)
+  const skipped = skippedNames(scoped, cfg.skippedNames || []);
   if (!resolved.length) throw new Error("Nothing to export for this scope.");
 
   const options = {
@@ -203,7 +243,16 @@ export async function runIfcExport(cfg, hooks = {}) {
     let guids = null;
     try { guids = await job.model.getGuidsByLocalIds(job.localIds); } catch { guids = null; }
     const name = ifcExportName(source.name, cfg);
-    const res = await extractInWorker(bytes, job.localIds, { ...options, guids, outName: name }, {
+    // a moved model (Positioning) is written where the viewer shows it (P19 D56)
+    const frame = window.__cooPose?.frame?.(job.modelId);
+    const p = frame?.pose;
+    const moved = p && (p.x || p.y || p.z || p.rot || (+p.scale > 0 && +p.scale !== 1));
+    // scale needs the merge worker (it scales every coordinate): one file per model cannot
+    if (moved && +p.scale > 0 && +p.scale !== 1) {
+      const msg = "{file} is scaled in the viewer. Export it inside a merged file, or set its scale back to 1.";
+      throw new Error(typeof window.t === "function" ? window.t("expScaledNeedsMerge", msg, { file: job.fileName }) : msg.replace("{file}", job.fileName));
+    }
+    const res = await extractInWorker(bytes, job.localIds, { ...options, guids, outName: name, ...(moved ? { poseFrame: frame } : {}) }, {
       token,
       onProgress: (p, phase) => progress(((i + p) / n) * 95, `${phase}${label} · ${Math.round(p * 100)}%`),
     });
@@ -211,26 +260,7 @@ export async function runIfcExport(cfg, hooks = {}) {
   }
   if (token.cancelled) throw new Error("Export cancelled.");
 
-  // deliver
-  const ctx = window.__cdeCtx;
-  const toProject = cfg.ifcDest === "project" && !!ctx;
-  const saved = [], fallback = [];
-  progress(96, toProject ? "Saving to project folder…" : `Downloading ${files.length} file(s)…`);
-  if (toProject) {
-    for (const f of files) {
-      const r = await saveToProject(ctx, f, cfg);
-      if (r.rel) { f.rel = r.rel; f.name = r.name; saved.push(r.rel); }
-      else fallback.push({ f, reason: r.reason });
-    }
-    if (fallback.length) {
-      await downloadAll(fallback.map((x) => x.f));
-      const why = [...new Set(fallback.map((x) => x.reason))].join("; ");
-      cdeToast(`Not saved to the project (${why}). Downloaded instead.`, "warn", 7000);
-    }
-    if (saved.length) cdeToast(`Saved: ${saved.map((r) => r.split("/").pop()).join(", ")}`, "ok");
-  } else {
-    await downloadAll(files);
-  }
+  const { saved, fallback, toProject } = await deliverIfcFiles(files, cfg, progress);
 
   const stats = {
     files: files.map((f) => f.rel || f.name),
@@ -244,7 +274,7 @@ export async function runIfcExport(cfg, hooks = {}) {
   };
   const where = saved.length && !fallback.length ? " · saved to project" : saved.length ? " · partly saved" : "";
   const warn = stats.dangling ? ` · ${stats.dangling} broken reference(s), see console` : stats.missing ? ` · ${stats.missing} not found` : "";
-  progress(100, `Done · ${stats.elements} elements · ${(stats.bytes / 1048576).toFixed(1)} MB${where}${warn}`);
+  progress(100, `Done · ${stats.elements} elements · ${(stats.bytes / 1048576).toFixed(1)} MB${where}${warn}` + skippedNote(skipped));
   if (stats.dangling) console.warn("[ifc-extract] dangling references: please report", stats.perFile);
   console.info("[ifc-extract] export done", stats);
   return { files, stats };

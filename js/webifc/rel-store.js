@@ -11,7 +11,7 @@
 
 import { fedScopeSuffix } from "./cls-store.js";
 
-export const REL_STORE_BUILD = 2; // v2: federation-scoped record key (project mode)
+export const REL_STORE_BUILD = 3; // v3: isLoaded() guards defaults against the async record read; v2: federation-scoped record key (project mode)
 
 const DB_NAME = "liteaeco-rel";
 const DB_VERSION = 1;
@@ -92,6 +92,9 @@ export function initRelStore() {
   let results = {}; // scenario -> { rows, fingerprints, ranAt }
   let settings = { minDepth: 0.005 }; // 5 mm grazing-contact threshold
   let loadedProjectKey = null;
+  // false while the record of the current project is still being read:
+  // role writes made then would be replaced by the stored record
+  let loaded = false;
   let saveTimer = null;
 
   const emit = () => window.dispatchEvent(new CustomEvent("rel-changed"));
@@ -124,7 +127,9 @@ export function initRelStore() {
     const key = projectKey();
     if (key === loadedProjectKey) return;
     loadedProjectKey = key;
+    loaded = false;
     const rec = await dbGet(key);
+    if (key !== loadedProjectKey) return; // a newer project load took over
     roles = { ...blankRoles(), ...(rec?.roles || {}) };
     for (const s of REL_SCENARIOS)
       roles[s] = { ...blankRoles()[s], ...(roles[s] || {}) };
@@ -152,6 +157,7 @@ export function initRelStore() {
     if (!roles.s3.hosts?.length && old.s3?.host) roles.s3.hosts = one(old.s3.host);
     results = rec?.results || {};
     settings = { minDepth: 0.005, ...(rec?.settings || {}) };
+    loaded = true;
     emit();
   }
 
@@ -187,6 +193,10 @@ export function initRelStore() {
       emit();
       return true;
     },
+    // true once the current project's record is read (defaults may be applied)
+    isLoaded: () => loaded,
+    // record key of the current project (federation scope included)
+    currentKey: () => loadedProjectKey,
     loadForProject,
     saveNow,
   };

@@ -22,7 +22,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 const HOST_IDS = ["prop-popup-content", "tree-prop-content"];
 const MARK = "data-ext-section"; // tag our injected nodes for idempotency

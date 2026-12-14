@@ -1,4 +1,18 @@
-# liteAECO IFC Viewer and Audit
+<p align="center">
+  <a href="https://liteaeco.com/">LiteAeco website</a>
+  |
+  <a href="https://liteaeco.com/news/">News</a>
+  |
+  <a href="https://liteaeco.com/info/about.html">About</a>
+  |
+  <a href="https://liteaeco.com/info/faqss.html">FAQ</a>
+  |
+  <a href="https://liteaeco.com/info/fund.html">Support</a>
+</p>
+
+<h1><img src="https://raw.githubusercontent.com/ltorrecilla/liteaeco/refs/heads/main/img/favicon.ico" width="32"/> Open Source AECO Tools</h1>
+
+## liteAECO IFC Viewer, coordination and audit tool
 
 Browser-based IFC viewing, auditing, and coordination.
 This source export excludes Project Hub.
@@ -8,12 +22,19 @@ See [export status](docs/export-status.md) before deployment.
 
 ## Features
 
-- IFC viewing and tablet controls.
-- Quality audits and attribute editing.
-- Excel-backed external attributes.
-- Coordination, clashes, and relationships.
+- IFC viewer with tablet mode.
+- Quality audits through IDS files and attribute editing.
+- Model based insight and dashboard.
+- Excel-backed external attributes, link data to model elements.
+- Align and reposition models automatically through coordination pyramid.
+- Coordination, clashes, and relationships between elements.
+- Compare models and elements between versions.
+- Compare discrepancies between disciplines like architecture and structure.
 - BCF issues and coordination-pack reading.
-- IFC subset and geometry exports.
+- IFC subset and geometry exports, with option to reduce size.
+- Merge IFC and export them as new models.
+- Export DXF floorplans and facades directly from the model.
+- Export 3d geometry as OBJ and GBL.
 
 ## Development
 
@@ -25,7 +46,7 @@ npm ci
 npm run dev
 ```
 
-Open http://localhost:5173/tools/ifc-viewer-audit.html.
+Open http://localhost:5173/tools/ifcscope.html.
 
 ## Build status
 

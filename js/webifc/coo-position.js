@@ -2,12 +2,21 @@
 // coo-position.js — Model position panel (repositioning). COO_BUILD 1
 //
 // Left dock (same geometry/styling as the Clash review dock) opened from
-// Additional tools > "Model position" (lucide move-3d). Lets the user move
-// and rotate a loaded model so federated models share one coordinate
-// frame: numeric fields, a 3D gizmo, "move into view" and a two-point
-// plan alignment. All scene work goes through window.__cooPose (main.js);
-// persistence goes through window.__cooProject (expectedModels entry of
-// the file, exported with the project workbook).
+// Settings > Models ("Reposition models…" / "Fix position") or the
+// far-away notice. Lets the user move and rotate a loaded model so
+// federated models share one coordinate frame. Layout, top to bottom:
+// header (back to Models when opened from there), model, quick placement
+// (copy another model's pose), interactive tools (gizmo, Move - Corner,
+// Align - 2 faces), coordinates (+ scale under Advanced), align models
+// (place next to main, Align by Pyramid with the pair as two badges), and a
+// fixed footer (hint, Reset, Apply).
+// All scene work goes through window.__cooPose (main.js); persistence
+// goes through window.__cooProject (expectedModels entry of the file,
+// exported with the project workbook).
+//
+// Copy from: copies x, y, z and rot of another repositioned model; scale
+// stays (a unit fix belongs to each file). Exact only when both files
+// share the same native IFC coordinates (usual for one planner).
 //
 // Frame: the panel speaks IFC (metres, plan rotation in degrees about
 // IFC Z, pivot = IFC origin). main.js owns the IFC<->scene conversion.
@@ -19,11 +28,21 @@
 // CD were clicked in opposite directions the result is offered with a
 // "Flip 180" follow-up instead of guessing.
 //
+// Align by Pyramid: the model's Pyramid (coordination point object, found
+// in the IFC text by coo-pyramid.js) is moved onto the main model's Pyramid.
+// Translation only; the pick lists show when either side has a choice
+// (always asked, best pair preselected). Offered only when the moved model
+// would join the main group (__cooPose.pyramidPlan checks it on paper).
+//
 // Bridges consumed: __cooPose, __cooModels, __cooProject, XLSX (export).
-// Bridges exposed:  __cooTogglePosition(id?) -> boolean (dock open state; id = open on that model).
+// Bridges exposed:  __cooTogglePosition(id?, { from }?) -> boolean (dock open state;
+//                     id = open on that model; from "models" = show the back button).
+//                   __cooExportProjectConfig() -> message (download the project workbook).
 // ============================================================
 
-export const COO_BUILD = 8; // v8: scoped viewer theme; v7: Scale field + unit-fix presets (pose scale); v6: __cooTogglePosition(id) opens on a given model (far-away notice); v5: claims the shared left-dock slot;  v4: Move - Corner (snapped point-to-point translation), button layout;  v3: face alignment defaults to SAME direction (flip mates); v2: staged edits (persist on Apply only), 2-face alignment, auto-close on section change
+import { pairPyramids } from "./coo-pyramid.js";
+
+export const COO_BUILD = 10; // v10: Align by Pyramid ("Align models" section after Coordinates, with Place next to main model; pair as two badges; pair picker, XY only, height and rotation notes, on-paper landing check); v9: back to Settings > Models, Copy from (pose of another model), sectioned layout with fixed Apply footer, export moved to Settings > Models; v8: scoped viewer theme; v7: Scale field + unit-fix presets (pose scale); v6: __cooTogglePosition(id) opens on a given model (far-away notice); v5: claims the shared left-dock slot;  v4: Move - Corner (snapped point-to-point translation), button layout;  v3: face alignment defaults to SAME direction (flip mates); v2: staged edits (persist on Apply only), 2-face alignment, auto-close on section change
 
 // ---------------- pure math (harnessed) ----------------
 const DEG = 180 / Math.PI;
@@ -106,7 +125,18 @@ const tt = (k, fb, v) =>
     : v ? String(fb).replace(/\{(\w+)\}/g, (m, x) => (v[x] != null ? String(v[x]) : m)) : fb;
 const escH = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (v) => (Math.abs(v) < 1e-9 ? "0" : String(Math.round(v * 1000) / 1000));
+const ZERO_POSE = Object.freeze({ x: 0, y: 0, z: 0, rot: 0, scale: 1 }); // native placement
+// Repositioned-model marker; Settings > Models (main.js) uses the same symbol.
+export const REPOSITIONED_MARK = "✥"; // ✥ (four teardrop-spoked asterisk)
 
+// Section caption inside the dock body
+const secTitle = (key, fb) =>
+  `<div class="text-[10px] font-semibold uppercase tracking-wide text-slate-400" data-i18n="${key}">${escH(tt(key, fb))}</div>`;
+// Teal outline action button (interactive picking tools)
+const toolBtn = (attr, key, fb, tipKey, tipFb) =>
+  `<button ${attr} class="flex-1 px-2 py-1.5 rounded border border-teal-300 text-teal-700 font-semibold hover:bg-teal-50" title="${escH(tt(tipKey, tipFb))}" data-i18n-title="${tipKey}" data-i18n="${key}">${escH(tt(key, fb))}</button>`;
+
+// Builds the dock once: header, scrollable body, fixed footer.
 function ensureDock() {
   let el = document.getElementById("coo-pos-dock");
   if (el) return el;
@@ -118,70 +148,136 @@ function ensureDock() {
   el.className = "clash-nav-popup closed";
   el.innerHTML = `
     <div class="properties-popup-header shrink-0">
-      <span class="text-sm font-bold text-slate-800" data-i18n="posTitle">${escH(tt("posTitle", "Model position"))}</span>
-      <button data-close title="${escH(tt("posClose", "Close"))}" data-i18n-title="posClose" class="text-slate-400 hover:text-slate-700 text-lg leading-none">&times;</button>
+      <div class="flex items-center gap-2 min-w-0">
+        <button data-back class="hidden prop-popup-close" title="${escH(tt("posBackTip", "Back to Settings > Models. Unsaved moves are discarded."))}" data-i18n-title="posBackTip" aria-label="${escH(tt("posBackTip", "Back to Settings > Models. Unsaved moves are discarded."))}" data-i18n-aria="posBackTip"><i data-lucide="arrow-left" class="w-4 h-4"></i></button>
+        <span class="text-sm font-bold text-slate-800 truncate" data-i18n="posTitle">${escH(tt("posTitle", "Model position"))}</span>
+      </div>
+      <button data-close title="${escH(tt("posClose", "Close"))}" data-i18n-title="posClose" class="prop-popup-close"><i data-lucide="x" class="w-4 h-4"></i></button>
     </div>
-    <div class="px-3 py-2 border-b border-slate-100 shrink-0 space-y-2 text-[11px]">
+    <div class="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-3 text-[11px]">
       <label class="block">
         <span class="text-slate-500 font-medium" data-i18n="posModel">${escH(tt("posModel", "Model"))}</span>
+        <span data-dirty class="hidden ml-1 px-1 rounded bg-amber-100 text-amber-800 font-semibold" data-i18n="posUnsaved">${escH(tt("posUnsaved", "Unsaved"))}</span>
         <select data-model class="mt-0.5 w-full px-2 py-1.5 border border-slate-200 rounded text-xs bg-white"></select>
       </label>
-      <div class="flex rounded border border-slate-200 overflow-hidden w-max" title="${escH(tt("posGizmoTip", "Gizmo mode"))}" data-i18n-title="posGizmoTip">
-        <button data-gmode="translate" class="px-2 py-0.5" data-i18n="posMove">${escH(tt("posMove", "Move"))}</button>
-        <button data-gmode="rotate" class="px-2 py-0.5 border-l border-slate-200" data-i18n="posRotate">${escH(tt("posRotate", "Rotate"))}</button>
+      <div class="space-y-1.5">
+        ${secTitle("posSecPlace", "Quick placement")}
+        <select data-copy class="w-full px-2 py-1.5 border border-slate-200 rounded text-xs bg-white" title="${escH(tt("posCopyTip", "Copy X, Y, Z and rotation from a repositioned model. Exact when both files share the same native coordinates. Scale is kept."))}" data-i18n-title="posCopyTip"></select>
       </div>
-      <div class="grid grid-cols-4 gap-1.5">
-        ${["x", "y", "z"].map((k) => `
-        <label class="flex flex-col gap-0.5 min-w-0">
-          <span class="text-slate-500">${k.toUpperCase()} (m)</span>
-          <input data-f="${k}" type="number" step="0.001" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
-        </label>`).join("")}
-        <label class="flex flex-col gap-0.5 min-w-0">
-          <span class="text-slate-500" data-i18n="posRotZ">${escH(tt("posRotZ", "Rot Z (°)"))}</span>
-          <input data-f="rot" type="number" step="0.01" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
-        </label>
+      <div class="space-y-1.5">
+        ${secTitle("posSecInteractive", "Interactive")}
+        <div class="flex items-center gap-1.5">
+          <span class="text-slate-500" data-i18n="posGizmo">${escH(tt("posGizmo", "Gizmo"))}</span>
+          <div class="flex rounded border border-slate-200 overflow-hidden w-max" title="${escH(tt("posGizmoTip", "Gizmo mode"))}" data-i18n-title="posGizmoTip">
+            <button data-gmode="translate" class="px-2 py-0.5" data-i18n="posMove">${escH(tt("posMove", "Move"))}</button>
+            <button data-gmode="rotate" class="px-2 py-0.5 border-l border-slate-200" data-i18n="posRotate">${escH(tt("posRotate", "Rotate"))}</button>
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5">
+          ${toolBtn("data-corner", "posCorner", "Move - Corner", "posCornerTip", "Pick a corner on this model, then the goal corner. Translation only; corners snap while hovering.")}
+          ${toolBtn("data-twopt", "posTwoPt", "Align - 2 faces", "posTwoPtTip", "Pick a face on this model, then the goal face. The model rotates in plan so the faces align; the picked points meet. Vertical-ish faces only.")}
+        </div>
       </div>
-      <div class="flex items-end gap-1.5">
-        <label class="flex flex-col gap-0.5 w-24 shrink-0">
-          <span class="text-slate-500" data-i18n="posScale">${escH(tt("posScale", "Scale"))}</span>
-          <input data-f="scale" type="number" step="any" min="0" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
-        </label>
-        <select data-scale-preset class="flex-1 min-w-0 px-1.5 py-1 border border-slate-200 rounded text-xs bg-white" title="${escH(tt("posScaleTip", "Wrong length unit in the file: scale the model about its IFC origin"))}" data-i18n-title="posScaleTip">
-          <option value="">${escH(tt("posScaleUnit", "Unit fix…"))}</option>
-          <option value="1">×1</option>
-          <option value="0.001">×0.001 (mm → m)</option>
-          <option value="0.01">×0.01 (cm → m)</option>
-          <option value="0.1">×0.1 (dm → m)</option>
-          <option value="10">×10</option>
-          <option value="100">×100</option>
-          <option value="1000">×1000 (m → mm)</option>
-          <option value="0.3048">×0.3048 (ft → m)</option>
-          <option value="0.0254">×0.0254 (in → m)</option>
-        </select>
+      <div class="space-y-1.5">
+        ${secTitle("posSecCoords", "Coordinates")}
+        <div class="grid grid-cols-4 gap-1.5">
+          ${["x", "y", "z"].map((k) => `
+          <label class="flex flex-col gap-0.5 min-w-0">
+            <span class="text-slate-500">${k.toUpperCase()} (m)</span>
+            <input data-f="${k}" type="number" step="0.001" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
+          </label>`).join("")}
+          <label class="flex flex-col gap-0.5 min-w-0">
+            <span class="text-slate-500" data-i18n="posRotZ">${escH(tt("posRotZ", "Rot Z (°)"))}</span>
+            <input data-f="rot" type="number" step="0.01" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
+          </label>
+        </div>
+        <details data-advanced class="group">
+          <summary class="cursor-pointer text-slate-500 select-none flex items-center gap-1"><span class="inline-block transition-transform group-open:rotate-90">&#9656;</span><span data-i18n="posAdvanced">${escH(tt("posAdvanced", "Advanced: scale"))}</span></summary>
+          <div class="flex items-end gap-1.5 mt-1.5">
+            <label class="flex flex-col gap-0.5 w-24 shrink-0">
+              <span class="text-slate-500" data-i18n="posScale">${escH(tt("posScale", "Scale"))}</span>
+              <input data-f="scale" type="number" step="any" min="0" class="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-xs">
+            </label>
+            <select data-scale-preset class="flex-1 min-w-0 px-1.5 py-1 border border-slate-200 rounded text-xs bg-white" title="${escH(tt("posScaleTip", "Wrong length unit in the file: scale the model about its IFC origin"))}" data-i18n-title="posScaleTip">
+              <option value="">${escH(tt("posScaleUnit", "Unit fix…"))}</option>
+              <option value="1">×1</option>
+              <option value="0.001">×0.001 (mm → m)</option>
+              <option value="0.01">×0.01 (cm → m)</option>
+              <option value="0.1">×0.1 (dm → m)</option>
+              <option value="10">×10</option>
+              <option value="100">×100</option>
+              <option value="1000">×1000 (m → mm)</option>
+              <option value="0.3048">×0.3048 (ft → m)</option>
+              <option value="0.0254">×0.0254 (in → m)</option>
+            </select>
+          </div>
+        </details>
       </div>
-      <div class="flex items-center gap-1.5">
-        <button data-apply class="flex-1 px-2 py-1.5 rounded border border-blue-300 text-blue-700 font-semibold hover:bg-blue-50" data-i18n="posApply">${escH(tt("posApply", "Apply"))}</button>
-        <button data-reset class="flex-1 px-2 py-1.5 rounded border border-red-300 text-red-700 font-semibold hover:bg-red-50" title="${escH(tt("posResetTip", "Back to the model's native placement"))}" data-i18n-title="posResetTip" data-i18n="posReset">${escH(tt("posReset", "Reset"))}</button>
-      </div>
-      <div class="flex items-center gap-1.5">
+      <div class="space-y-1.5">
+        ${secTitle("posSecAlign", "Align models")}
         <button data-view class="w-full px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50" title="${escH(tt("posViewTip", "Place this model beside the main model, on the same base level, on the right as seen from the camera. Then refine with Move - Corner."))}" data-i18n-title="posViewTip" data-i18n="posView">${escH(tt("posView", "Place next to main model"))}</button>
+        <div data-pyr class="space-y-1.5">
+          <button data-pyr-align class="w-full px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5">
+            <span data-pyr-spin class="v3d-spinner shrink-0" style="display:none"></span>
+            <span data-i18n="posAlignPyramid">${escH(tt("posAlignPyramid", "Align by Pyramid"))}</span>
+          </button>
+          <div data-pyr-pick class="hidden space-y-1">
+            <label class="flex items-center gap-1.5 min-w-0">
+              <span class="w-11 shrink-0 text-slate-500" data-i18n="posPyramidOrigin">${escH(tt("posPyramidOrigin", "Origin"))}</span>
+              <select data-pyr-model class="flex-1 min-w-0 px-2 py-1 border border-slate-200 rounded text-xs bg-white" title="${escH(tt("posPyramidFromTip", "Pyramid of this model"))}" data-i18n-title="posPyramidFromTip"></select>
+            </label>
+            <label class="flex items-center gap-1.5 min-w-0">
+              <span class="w-11 shrink-0 text-slate-500" data-i18n="posPyramidGoal">${escH(tt("posPyramidGoal", "Goal"))}</span>
+              <select data-pyr-main class="flex-1 min-w-0 px-2 py-1 border border-slate-200 rounded text-xs bg-white" title="${escH(tt("posPyramidToTip", "Goal Pyramid"))}" data-i18n-title="posPyramidToTip"></select>
+            </label>
+          </div>
+          <label class="flex items-center gap-1.5 text-slate-600 select-none">
+            <input data-pyr-xy type="checkbox">
+            <span data-i18n="posPyramidXYOnly">${escH(tt("posPyramidXYOnly", "Plan position only (XY)"))}</span>
+          </label>
+          <div class="space-y-1">
+            <div data-pyr-pair class="hidden space-y-1"></div>
+            <div data-pyr-info class="text-slate-500 whitespace-pre-line"></div>
+          </div>
+        </div>
       </div>
-      <div class="flex items-center gap-1.5">
-        <button data-corner class="flex-1 px-2 py-1.5 rounded border border-teal-300 text-teal-700 font-semibold hover:bg-teal-50" title="${escH(tt("posCornerTip", "Pick a corner on this model, then the goal corner. Translation only; corners snap while hovering."))}" data-i18n-title="posCornerTip" data-i18n="posCorner">${escH(tt("posCorner", "Move - Corner"))}</button>
-        <button data-twopt class="flex-1 px-2 py-1.5 rounded border border-teal-300 text-teal-700 font-semibold hover:bg-teal-50" title="${escH(tt("posTwoPtTip", "Pick a face on this model, then the goal face. The model rotates in plan so the faces align; the picked points meet. Vertical-ish faces only."))}" data-i18n-title="posTwoPtTip" data-i18n="posTwoPt">${escH(tt("posTwoPt", "Align - 2 faces"))}</button>
-      </div>
+    </div>
+    <div class="shrink-0 border-t border-slate-200 px-3 py-2 space-y-1.5 text-[11px]">
       <div class="flex items-center gap-1.5">
         <div data-hint class="flex-1 text-slate-600 min-h-[16px]"></div>
         <button data-flip class="hidden px-2 py-1 rounded border border-amber-300 text-amber-700 font-semibold hover:bg-amber-50" title="${escH(tt("posFlipTip", "Rotate the result by 180° (align facing walls instead of parallel ones)"))}" data-i18n-title="posFlipTip" data-i18n="posFlip">${escH(tt("posFlip", "Flip 180"))}</button>
         <button data-pickcancel class="hidden px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50" data-i18n="btnCancel">${escH(tt("btnCancel", "Cancel"))}</button>
       </div>
-    </div>
-    <div class="px-3 py-2 shrink-0 text-[11px]">
-      <button data-export class="w-full px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50" title="${escH(tt("posExportTip", "Project workbook: INFO, EXPECTED MODELS (with X Y Z Rotation), CONTACTS"))}" data-i18n-title="posExportTip" data-i18n="posExport">${escH(tt("posExport", "Export project configuration file"))}</button>
-      <p class="mt-2 text-slate-400 leading-snug" data-i18n="posFooter">${escH(tt("posFooter", "Moves are previews until Apply. Apply stores the position in the project (re-applied on load); closing the panel discards unsaved moves. Clash results of moved pairs rerun automatically."))}</p>
+      <div class="flex items-center gap-1.5">
+        <button data-reset class="px-2 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 hover:text-red-700" title="${escH(tt("posResetTip", "Back to the model's native placement"))}" data-i18n-title="posResetTip" data-i18n="posReset">${escH(tt("posReset", "Reset"))}</button>
+        <button data-apply class="flex-1 px-2 py-1.5 rounded bg-blue-600 text-white font-semibold hover:bg-blue-700 disabled:opacity-40" data-i18n="posApply">${escH(tt("posApply", "Apply"))}</button>
+      </div>
+      <p class="text-slate-400 leading-snug" data-i18n="posFooter">${escH(tt("posFooter", "Moves are previews until Apply. Closing discards them."))}</p>
     </div>`;
   document.body.appendChild(el);
+  // header icons (Lucide, same button style as the Settings close)
+  try { window.lucide?.createIcons?.(); } catch (err) { console.warn("[coo] position icons failed", err); }
   return el;
+}
+
+/**
+ * Downloads the project workbook (INFO, EXPECTED MODELS with poses,
+ * CONTACTS). Called from Settings > Models. Returns a status message.
+ */
+export function exportProjectConfig() {
+  const cp = window.__cooProject;
+  const XLSX = window.XLSX;
+  if (!XLSX || !cp?.currentName) return tt("posHintNoProject", "No project open yet.");
+  try {
+    const wb = cp.exportProjectWorkbook(XLSX);
+    if (!wb) return tt("posHintExportFailed", "Export failed.");
+    const info = cp.getInfo?.() || {};
+    const stem = String(info.number || cp.currentName || "project").replace(/[^\w.-]+/g, "_");
+    XLSX.writeFile(wb, `${stem}_project.xlsx`);
+    return tt("posHintExported", "Project configuration exported.");
+  } catch (err) {
+    return tt("posHintExportFailedMsg", "Export failed: {msg}", { msg: err?.message || err });
+  }
 }
 
 export function initCooPosition() {
@@ -192,7 +288,12 @@ export function initCooPosition() {
   const hint = $("[data-hint]");
   const flipBtn = $("[data-flip]");
   const cancelBtn = $("[data-pickcancel]");
+  const copySel = $("[data-copy]");
+  const applyBtn = $("[data-apply]");
+  const backBtn = $("[data-back]");
+  const dirtyBadge = $("[data-dirty]");
   let currentId = null;
+  let origin = null; // "models" when opened from Settings > Models (back target)
   let gmode = "translate";
   let lastAlign = null; // { A, n1, C, n2, basePose } for Flip 180
   let picking = false;
@@ -218,6 +319,22 @@ export function initCooPosition() {
   };
   const models = () => window.__cooModels?.list?.() || [];
 
+  // Saved pose differs from the native placement (move, rotation or scale).
+  // The current model is judged by its baseline, so a preview does not mark it.
+  function isRepositioned(id) {
+    const p = id === currentId && baseline ? baseline : window.__cooPose?.get?.(id);
+    return !!p && posesDiffer(p, ZERO_POSE);
+  }
+  // Native <option> holds text only: the marker is a Unicode symbol.
+  function modelLabel(m) {
+    return `${isRepositioned(m.id) ? REPOSITIONED_MARK + " " : ""}[${m.tag || "-"}] - ${m.fileName || m.id}`;
+  }
+  function renderModelLabels() {
+    for (const o of sel.options) {
+      const m = models().find((x) => x.id === o.value);
+      if (m) o.textContent = modelLabel(m);
+    }
+  }
   function renderModels() {
     const list = models();
     const prev = currentId;
@@ -225,7 +342,7 @@ export function initCooPosition() {
     for (const m of list) {
       const o = document.createElement("option");
       o.value = m.id;
-      o.textContent = `[${m.tag || "-"}] - ${m.fileName || m.id}`;
+      o.textContent = modelLabel(m);
       sel.appendChild(o);
     }
     if (!list.length) { currentId = null; return; }
@@ -238,13 +355,48 @@ export function initCooPosition() {
     for (const k of ["x", "y", "z", "rot", "scale"]) {
       const inp = $(`[data-f="${k}"]`);
       const v = k === "scale" ? (p ? (+p.scale > 0 ? +p.scale : 1) : null) : p?.[k];
-      if (inp && document.activeElement !== inp) inp.value = p ? (k === "scale" ? String(v) : fmt(v)) : "";
+      if (inp && document.activeElement !== inp) {
+        inp.value = p ? (k === "scale" ? String(v) : fmt(v)) : "";
+        inp.dataset.shown = inp.value; // typed edits are detected against this
+      }
       if (inp) inp.disabled = !p;
     }
     const sp = $("[data-scale-preset]");
     if (sp) { sp.value = ""; sp.disabled = !p; }
-    dock.querySelectorAll("[data-apply],[data-reset],[data-view],[data-twopt],[data-corner]")
+    dock.querySelectorAll("[data-reset],[data-view],[data-twopt],[data-corner]")
       .forEach((b) => { b.disabled = !currentId; });
+    renderCopy();
+    renderDirty();
+    renderModelLabels();
+  }
+  // Unsaved = a staged preview differs from the persisted pose, or a field
+  // was typed into without Apply. Drives the badge and the Apply button.
+  function isDirty() {
+    if (!currentId) return false;
+    const now = window.__cooPose?.get?.(currentId);
+    if (baseline && now && posesDiffer(now, baseline)) return true;
+    return [...dock.querySelectorAll("[data-f]")].some((inp) => inp.value !== (inp.dataset.shown ?? inp.value));
+  }
+  function renderDirty() {
+    const dirty = isDirty();
+    dirtyBadge.classList.toggle("hidden", !dirty);
+    applyBtn.disabled = !dirty;
+  }
+  // "Copy from" lists the other loaded models that were moved or rotated
+  // (a scale-only unit fix has no position worth copying).
+  function renderCopy() {
+    const moved = models().filter((m) => {
+      const p = m.id !== currentId && window.__cooPose?.get?.(m.id);
+      return p && posesDiffer({ ...p, scale: 1 }, ZERO_POSE);
+    });
+    const head = moved.length ? tt("posCopyFrom", "Copy position from…") : tt("posCopyNone", "Copy from: no repositioned model yet");
+    copySel.innerHTML = `<option value="">${escH(head)}</option>` +
+      moved.map((m) => `<option value="${escH(m.id)}">${escH(`[${m.tag || "-"}] - ${m.fileName || m.id}`)}</option>`).join("");
+    copySel.value = "";
+    copySel.disabled = !currentId || !moved.length;
+  }
+  function renderBack() {
+    backBtn.classList.toggle("hidden", origin !== "models");
   }
   function renderGmode() {
     dock.querySelectorAll("[data-gmode]").forEach((b) => {
@@ -273,10 +425,14 @@ export function initCooPosition() {
     flipBtn.classList.add("hidden");
     renderFields();
     attachGizmo();
+    refreshPyramids();
   }
 
   // ---- open / close ----
-  const open = () => {
+  // opts.from: "models" shows the back button (return to Settings > Models)
+  const open = (opts) => {
+    origin = opts?.from === "models" ? "models" : null;
+    renderBack();
     document.getElementById("nav-viewer")?.click();
     // one left panel at a time: closes Settings / Clash review if open.
     // NOTE: claim BEFORE removing "closed" — showSection (triggered by the
@@ -291,6 +447,7 @@ export function initCooPosition() {
     attachGizmo();
     setHint(currentId ? tt("posHintPreview", "Moves are previews. Apply to save.") : tt("posHintLoad", "Load a model first."));
     syncBtn();
+    refreshPyramids();
   };
   const close = () => {
     if (picking) cancelPick();
@@ -312,17 +469,18 @@ export function initCooPosition() {
     }).observe(viewerSection, { attributes: true, attributeFilter: ["class", "style"] });
   }
   // id: open (or stay open) on that model, e.g. from the far-away notice
-  window.__cooTogglePosition = (id) => {
+  window.__cooTogglePosition = (id, opts) => {
     if (id) {
-      if (!isOpen()) open();
+      if (!isOpen()) open(opts);
       if (models().some((m) => m.id === id) && currentId !== id) selectModel(id);
       setHint(tt("posHintPreview", "Moves are previews. Apply to save."));
       return true;
     }
     if (isOpen()) { close(); return false; }
-    open();
+    open(opts);
     return true;
   };
+  window.__cooExportProjectConfig = exportProjectConfig;
 
   // ---- two-point alignment ----
   function cancelPick() {
@@ -405,7 +563,139 @@ export function initCooPosition() {
     flipBtn.dataset.flipped = flip ? "1" : "";
   }
 
+  // ---- Align by Pyramid ----
+  const pyrBtn = $("[data-pyr-align]");
+  const pyrPick = $("[data-pyr-pick]");
+  const pyrModelSel = $("[data-pyr-model]");
+  const pyrMainSel = $("[data-pyr-main]");
+  const pyrXY = $("[data-pyr-xy]");
+  const pyrInfo = $("[data-pyr-info]");
+  const pyrPair = $("[data-pyr-pair]");
+  const pyrSpin = $("[data-pyr-spin]");
+  // one Pyramid as a badge on its own line: discipline tag, then the name
+  const pyrBadge = (tag, name, tip) =>
+    `<div class="min-w-0"><span class="inline-flex max-w-full items-center gap-1 px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 text-slate-700" title="${escH(tip)}">` +
+    `<span class="font-semibold shrink-0">[${escH(tag || "-")}]</span><span class="truncate">${escH(name)}</span></span></div>`;
+  // The picked pair as badges. Off since the Origin / Goal lists show the
+  // same; kept for a later use (set SHOW_PAIR_BADGES to bring them back).
+  const SHOW_PAIR_BADGES = false;
+  const renderPair = (mine, target) => {
+    pyrPair.classList.toggle("hidden", !SHOW_PAIR_BADGES || !mine || !target);
+    pyrPair.innerHTML = mine && target
+      ? pyrBadge(models().find((m) => m.id === currentId)?.tag, mine.name, tt("posPyramidFromTip", "Pyramid of this model")) +
+        pyrBadge(target.tag, target.p.name, tt("posPyramidToTip", "Goal Pyramid"))
+      : "";
+  };
+  // busy: spinner in the button while Pyramids are scanned (background worker)
+  const pyrBusy = (on) => { pyrSpin.style.display = on ? "inline-block" : "none"; };
+  const fmtLen = (m) => {
+    const a = Math.abs(m);
+    return a >= 1000 ? (m / 1000).toFixed(2) + " km" : a >= 1 ? m.toFixed(2) + " m" : (m * 100).toFixed(1) + " cm";
+  };
+  // pyr.mine: this model's Pyramids; pyr.targets: [{ modelId, label, p }]
+  // over the other models (main model first); pyr.plan: last planned move
+  const pyr = { scanToken: 0, planToken: 0, mine: [], targets: [], plan: null, reason: "" };
+  const pyrOff = (reason) => {
+    pyr.plan = null;
+    pyr.reason = reason || "";
+    pyrBtn.disabled = true;
+    pyrBtn.title = pyr.reason || tt("posAlignPyramidTip", "Move this model so its Pyramid matches the main model's Pyramid.");
+    pyrInfo.textContent = pyr.reason;
+    renderPair(null, null);
+  };
+  const targetOf = () => pyr.targets[Number(pyrMainSel.value)] || null;
+  const mineOf = () => pyr.mine.find((p) => String(p.id) === pyrModelSel.value) || null;
+
+  // rescan both sides (cached by the bridge), rebuild the pick lists
+  async function refreshPyramids() {
+    const token = ++pyr.scanToken;
+    pyr.planToken++; // a plan still running belongs to the old lists
+    if (!isOpen() || !currentId || !window.__cooPose?.pyramids) { pyrBusy(false); pyrOff(""); return; }
+    pyrOff(tt("posPyramidLooking", "Looking for Pyramids..."));
+    pyrPick.classList.add("hidden"); // back once this model's pair is known
+    pyrBusy(true);
+    const others = models().filter((m) => m.id !== currentId && m.visible !== false);
+    // the main model (active) leads the target list
+    others.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+    let mine, theirs;
+    try {
+      [mine, ...theirs] = await Promise.all([currentId, ...others.map((m) => m.id)].map((id) => window.__cooPose.pyramids(id)));
+    } finally {
+      if (token === pyr.scanToken) pyrBusy(false);
+    }
+    if (token !== pyr.scanToken) return;
+    pyr.mine = mine.pyramids || [];
+    pyr.targets = [];
+    others.forEach((m, i) => {
+      for (const p of theirs[i].pyramids || []) pyr.targets.push({ modelId: m.id, tag: m.tag, label: `[${m.tag || "-"}]-${p.name}`, p });
+    });
+    if (mine.status === "noifc") { pyrOff(tt("posPyramidNoIfc", "No IFC source to scan")); return; }
+    if (!pyr.mine.length) { pyrOff(tt("posPyramidNoneModel", "No Pyramid in this model")); return; }
+    if (!pyr.targets.length) { pyrOff(tt("posPyramidNoneMain", "No Pyramid in main model")); return; }
+    // default pair: within the first target model (the main one)
+    const firstModel = pyr.targets[0].modelId;
+    const pair = pairPyramids(pyr.mine, pyr.targets.filter((t) => t.modelId === firstModel).map((t) => t.p));
+    const myTag = models().find((m) => m.id === currentId)?.tag || "-";
+    pyrModelSel.innerHTML = pyr.mine.map((p) => `<option value="${p.id}">${escH(`[${myTag}]-${p.name}`)}</option>`).join("");
+    pyrMainSel.innerHTML = pyr.targets.map((t, i) => `<option value="${i}">${escH(t.label)}</option>`).join("");
+    pyrModelSel.value = String(pair.model.id);
+    pyrMainSel.value = String(pyr.targets.findIndex((t) => t.modelId === firstModel && t.p === pair.main));
+    // Origin / Goal always shown once a pair exists: they name the pair, and
+    // a choice on either side is always asked (best pair preselected)
+    pyrPick.classList.remove("hidden");
+    await planPyramids();
+  }
+
+  // plan the move for the picked pair; enable only when it lands on paper
+  async function planPyramids() {
+    const token = ++pyr.planToken;
+    const mine = mineOf(), target = targetOf();
+    if (!currentId || !mine || !target) return;
+    let plan;
+    try {
+      plan = await window.__cooPose.pyramidPlan(currentId, {
+        pyramidId: mine.id, targetId: target.modelId, targetPyramidId: target.p.id, xyOnly: pyrXY.checked,
+      });
+    } catch (err) {
+      // a failed plan must not leave an old move enabled
+      console.warn("[coo] Pyramid plan failed", err);
+      if (token === pyr.planToken) pyrOff(tt("posHintAlignFailed", "Alignment failed: {msg}", { msg: err?.message || err }));
+      return;
+    }
+    if (token !== pyr.planToken) return;
+    if (!plan || plan.error) { pyrOff(tt("posPyramidNoneMain", "No Pyramid in main model")); return; }
+    pyr.plan = plan;
+    // under the pair badges: height and rotation differences
+    const lines = [tt("posPyramidDz", "Height difference: {d}", { d: fmtLen(plan.dz) })];
+    if (plan.rotWarn) lines.push(tt("posPyramidRotWarn", "Rotation differs by {a}°. Not corrected.", { a: fmt(plan.rotDiff) }));
+    if (!plan.lands) {
+      pyrOff(tt("posPyramidStillFar", "Pyramids found, but the model would still be far away"));
+      renderPair(mine, target);
+      pyrInfo.textContent = lines.concat(pyr.reason).join("\n");
+      return;
+    }
+    pyr.reason = "";
+    pyrBtn.disabled = false;
+    pyrBtn.title = tt("posAlignPyramidTip", "Move this model so its Pyramid matches the main model's Pyramid.");
+    renderPair(mine, target);
+    pyrInfo.textContent = lines.join("\n");
+  }
+
+  function alignByPyramid() {
+    const plan = pyr.plan;
+    if (!currentId || !plan || !plan.lands) return;
+    window.__cooPose.stage(currentId, plan.pose); // preview; Apply saves
+    renderFields();
+    const msg = tt("posPyramidMoved", "Moved {d} to match the Pyramids (preview). Apply to save.", { d: fmtLen(plan.distance) });
+    setHint(plan.rotWarn ? msg + " " + tt("posPyramidRotWarn", "Rotation differs by {a}°. Not corrected.", { a: fmt(plan.rotDiff) }) : msg);
+  }
+
   // ---- wiring ----
+  pyrBtn.addEventListener("click", alignByPyramid);
+  pyrModelSel.addEventListener("change", planPyramids);
+  pyrMainSel.addEventListener("change", planPyramids);
+  pyrXY.addEventListener("change", planPyramids);
+  window.addEventListener("coo-pyramid-keywords", () => { if (isOpen()) refreshPyramids(); });
   $("[data-close]").addEventListener("click", close);
   sel.addEventListener("change", () => selectModel(sel.value));
   dock.querySelectorAll("[data-gmode]").forEach((b) => b.addEventListener("click", () => {
@@ -413,10 +703,12 @@ export function initCooPosition() {
     renderGmode();
     window.__cooPose?.gizmoMode?.(gmode);
   }));
-  $("[data-apply]").addEventListener("click", () => {
+  applyBtn.addEventListener("click", () => {
     if (!currentId) return;
     const p = window.__cooPose?.set?.(currentId, readFields()); // persists
     baseline = p || readFields();
+    // a focused field keeps its typed text: mark it as saved too
+    dock.querySelectorAll("[data-f]").forEach((inp) => { inp.dataset.shown = inp.value; });
     renderFields();
     setHint(tt("posHintSaved", "Position saved to the project."));
   });
@@ -445,24 +737,32 @@ export function initCooPosition() {
   $("[data-corner]").addEventListener("click", moveCorner);
   cancelBtn.addEventListener("click", cancelPick);
   flipBtn.addEventListener("click", () => applyAlign(flipBtn.dataset.flipped !== "1"));
-  dock.querySelectorAll("[data-f]").forEach((inp) => inp.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("[data-apply]").click();
-  }));
-  $("[data-export]").addEventListener("click", () => {
-    const cp = window.__cooProject;
-    const XLSX = window.XLSX;
-    if (!XLSX || !cp?.currentName) { setHint(tt("posHintNoProject", "No project open yet.")); return; }
-    try {
-      const wb = cp.exportProjectWorkbook(XLSX);
-      if (!wb) { setHint(tt("posHintExportFailed", "Export failed.")); return; }
-      const info = cp.getInfo?.() || {};
-      const stem = String(info.number || cp.currentName || "project").replace(/[^\w.-]+/g, "_");
-      XLSX.writeFile(wb, `${stem}_project.xlsx`);
-      setHint(tt("posHintExported", "Project configuration exported."));
-    } catch (err) {
-      setHint(tt("posHintExportFailedMsg", "Export failed: {msg}", { msg: err?.message || err }));
-    }
+  dock.querySelectorAll("[data-f]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") applyBtn.click();
+    });
+    inp.addEventListener("input", renderDirty);
   });
+  // back to Settings > Models; leaving discards unsaved moves like close
+  backBtn.addEventListener("click", () => {
+    close();
+    window.__openModelsSettings?.();
+  });
+  // copy another model's pose (preview; Apply saves). Scale stays: a unit
+  // fix belongs to this file, and the pivot is each file's IFC origin.
+  copySel.addEventListener("change", () => {
+    const srcId = copySel.value;
+    if (!currentId || !srcId) return;
+    const src = window.__cooPose?.get?.(srcId);
+    const cur = window.__cooPose?.get?.(currentId) || {};
+    if (!src) return;
+    window.__cooPose?.stage?.(currentId, { x: src.x, y: src.y, z: src.z, rot: src.rot, scale: +cur.scale > 0 ? +cur.scale : 1 });
+    const name = models().find((m) => m.id === srcId)?.fileName || srcId;
+    renderFields();
+    setHint(tt("posHintCopied", "Position copied from {name} (preview). Apply to save.", { name }));
+  });
+  // dynamic option labels are not covered by the data-i18n pass
+  document.addEventListener("languageLoaded", () => { if (isOpen()) { renderCopy(); refreshPyramids(); } });
 
   // live + committed pose changes from the gizmo / other callers
   window.addEventListener("coo-pose-live", (e) => {
@@ -470,15 +770,20 @@ export function initCooPosition() {
     const p = e.detail.pose;
     for (const k of ["x", "y", "z", "rot"]) {
       const inp = $(`[data-f="${k}"]`);
-      if (inp && document.activeElement !== inp) inp.value = fmt(p[k]);
+      if (inp && document.activeElement !== inp) { inp.value = fmt(p[k]); inp.dataset.shown = inp.value; }
     }
   });
-  window.addEventListener("coo-pose-changed", () => { if (isOpen()) renderFields(); });
+  window.addEventListener("coo-pose-changed", () => {
+    if (!isOpen()) return;
+    renderFields();
+    if (mineOf() && targetOf()) planPyramids(); // any pose change moves a Pyramid
+  });
   window.addEventListener("coo-models-changed", () => {
     if (!isOpen()) return;
     renderModels();
     renderFields();
     attachGizmo();
+    refreshPyramids();
   });
 
   return window.__cooTogglePosition;

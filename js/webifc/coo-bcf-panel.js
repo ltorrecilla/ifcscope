@@ -19,10 +19,12 @@ import {
 } from "./coo-bcf-detail.js";
 import { bcfText } from "./coo-bcf-cde.js";
 import { createFilterStore, createFilterBar, matchesFilters } from "./coo-bcf-filters.js";
+import { findMarkerAnchor } from "./coo-bcf-anchor.js";
+import { openMarkupEditor } from "./coo-markup-panel.js";
 // "t" is a topic variable in this file: the text helper is imported as txt
 import { t as txt } from "./coo-bcf-shared.js";
 
-export const COO_BUILD = 7; // v7: scoped viewer theme; v6: New issue form fits the dock (labels above fields), project contacts for "Assigned to"; v5: v5: "Filters" (same multi-select filters as the board, shared state) instead of status chips; v4: v4: scope filter (This federation / All), shared with the board; v3: running issue number in the list; v2: project mode (M4) access banner, author from the project
+export const COO_BUILD = 13; // v13: "Raise issue" may bring labels (Structure check findings: "Structure check") and shows "(from structure check)" (P10 A9); v12: "Update image" retakes the screenshot and opens the editor; v11: "Mark up" / "Edit markup" on an issue, kept markup reopens on the original (D17); v10: the screenshot of a new issue opens in the markup editor; Apply replaces it (P13); v9: new issues get their marker automatically (selection or view centre, coo-bcf-anchor.js); a clash issue shows its marker before Create; v8: marker "Show" leaves a gizmo axis view; v7: scoped viewer theme; v6: New issue form fits the dock (labels above fields), project contacts for "Assigned to"; v5: v5: "Filters" (same multi-select filters as the board, shared state) instead of status chips; v4: v4: scope filter (This federation / All), shared with the board; v3: running issue number in the list; v2: project mode (M4) access banner, author from the project
 
 
 
@@ -183,6 +185,44 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
   // .bcf at sane sizes (max 1600 px, JPEG)
 
 
+  // create form: marker button label and hint follow pendingMarker, updated
+  // in place so whatever the user typed stays
+  function renderNewMarkerState() {
+    const b = dock.querySelector("[data-place-marker]");
+    if (b) b.textContent = pendingMarker ? txt("issDockReposition", "Reposition Marker") : txt("issDockPlaceMarker", "Place marker on model");
+    const st = dock.querySelector("[data-marker-state]");
+    if (st) st.textContent = pendingMarker ? txt("issDockMarkerPlaced", "Marker placed (dashed circle). Click Reposition Marker to adjust; it is saved with the issue.") : "";
+  }
+
+  // Auto marker for a new issue (coo-bcf-anchor.js): on the selection, else
+  // the surface at the view centre. Only the latest request counts; it never
+  // replaces a marker already placed (clash centre, or a manual pick).
+  let anchorRequest = 0;
+  async function autoPlaceMarker() {
+    const req = ++anchorRequest;
+    const found = await findMarkerAnchor(window.__cooBcfCtx);
+    if (req !== anchorRequest || !creating || pendingMarker || placingFor || !found) return;
+    pendingMarker = found.point;
+    showPreviewMarker(pendingMarker);
+    renderNewMarkerState();
+  }
+
+  // P13: the screenshot in the markup editor. Right after Create (D21:
+  // always; Skip keeps it) and from "Mark up" / "Edit markup" in the detail.
+  // A markup kept in this browser (D17) reopens on the clean original with
+  // its shapes; otherwise the current screenshot is the original. Apply
+  // replaces the issue screenshot; the issue itself is never at risk.
+  async function markUp(guid) {
+    const kept = core.markupOf?.(guid) || null;
+    const image = kept?.original || core.snapshots.get(guid);
+    if (!image) return;
+    let res = null;
+    try { res = await openMarkupEditor({ image, shapes: kept?.shapes || [] }); }
+    catch (err) { console.warn("[coo-bcf] markup editor failed", err); }
+    if (res && core.bcf.list.has(guid))
+      core.setSnapshotImage(guid, res.png, res.dataUrl, { original: image, shapes: res.shapes });
+  }
+
   // one-shot marker pick: next click on the model surface becomes the anchor
   function armMarkerPick(target) {
     const ctx = window.__cooBcfCtx;
@@ -204,10 +244,8 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
     const onKey = (e) => {
       if (e.key !== "Escape") return;
       done();
-      if (target === "new") {
-        const st = dock.querySelector("[data-marker-state]");
-        if (st) st.textContent = pendingMarker ? txt("issDockMarkerPlaced", "Marker placed (dashed circle). Click Reposition Marker to adjust; it is saved with the issue.") : "";
-      } else render();
+      if (target === "new") renderNewMarkerState();
+      else render();
     };
     const onPick = async (e) => {
       if (e.button !== 0) return;
@@ -232,10 +270,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
       }
       if (target0 === "new") {
         // keep what the user typed: update the marker button and hint in place
-        const b = dock.querySelector("[data-place-marker]");
-        if (b) b.textContent = pendingMarker ? txt("issDockReposition", "Reposition Marker") : txt("issDockPlaceMarker", "Place marker on model");
-        const st = dock.querySelector("[data-marker-state]");
-        if (st) st.textContent = pendingMarker ? txt("issDockMarkerPlaced", "Marker placed (dashed circle). Click Reposition Marker to adjust; it is saved with the issue.") : "";
+        renderNewMarkerState();
       } else {
         render();
         renderMarkers();
@@ -273,7 +308,9 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
       try { marker.delete?.(id); } catch (e) { /* engine variant */ }
     }
     markerHandles = [];
-    try { if (!markerHandles.length && typeof marker.dispose === "function" && marker.list?.size && !core.allMarkers().length) marker.dispose(); } catch (e) { }
+    // leftovers without any issue marker: dispose, but never while the
+    // new-issue preview circle is shown (it lives in the same component)
+    try { if (previewHandle == null && typeof marker.dispose === "function" && marker.list?.size && !core.allMarkers().length) marker.dispose(); } catch (e) { }
     for (const { guid, x, y, z } of core.allMarkers()) {
       const t = core.bcf.list.get(guid);
       if (!t) continue;
@@ -326,6 +363,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
   async function flyToPoint(p) {
     try {
       const ctx = window.__cooBcfCtx;
+      ctx?.leaveAxisView?.(); // a close-up is a 3D view
       const cam = ctx?.world?.camera;
       const cur = cam?.three?.position;
       if (cam?.controls?.setLookAt && cur) {
@@ -418,7 +456,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
 
 
   // prefill for the create form (set by "Raise issue" from the clash review)
-  let prefill = null; // { title, description, clash:{pairKey, clashKey, engine} }
+  let prefill = null; // { title, description, clash:{pairKey, clashKey, engine, kind?}, labels? }
   // the create form is rebuilt by render(); anything typed lives only in the
   // DOM, so re-renders (marker pick, model events) used to wipe it. The
   // draft is captured before every re-render while creating and restored
@@ -448,7 +486,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
       const pf = prefill || {};
       hostEl.innerHTML = `
       <div class="p-3 space-y-2 text-xs">
-        <p class="font-bold text-slate-700">${esc(txt("issNew", "New issue"))}${pf.clash ? ` <span class="font-normal text-slate-400">${esc(txt("issDockFromClash", "(from clash)"))}</span>` : ""}</p>
+        <p class="font-bold text-slate-700">${esc(txt("issNew", "New issue"))}${pf.clash ? ` <span class="font-normal text-slate-400">${esc(pf.clash.kind ? txt("issDockFromStructure", "(from structure check)") : txt("issDockFromClash", "(from clash)"))}</span>` : ""}</p>
         <input data-f="title" placeholder="${esc(txt("issColTitle", "Title"))}" value="${esc(pf.title || "")}" class="w-full px-2 py-1.5 border border-slate-200 rounded"/>
         <textarea data-f="description" placeholder="${esc(txt("issDescription", "Description"))}" rows="3"
           class="w-full px-2 py-1.5 border border-slate-200 rounded resize-none">${esc(pf.description || "")}</textarea>
@@ -470,7 +508,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
           ${esc(pendingMarker ? txt("issDockReposition", "Reposition Marker") : txt("issDockPlaceMarker", "Place marker on model"))}
         </button>
         <p data-marker-state class="text-[10px] text-slate-400">${pendingMarker ? esc(txt("issDockMarkerPlaced", "Marker placed (dashed circle). Click Reposition Marker to adjust; it is saved with the issue.")) : ""}</p>
-        <p class="text-[10px] text-slate-400">${esc(txt("issDockAutoAttach", "Camera, current selection and a screenshot are attached automatically."))}</p>
+        <p class="text-[10px] text-slate-400">${esc(txt("issDockAutoAttach", "Camera, current selection and a screenshot are attached automatically. After Create you can mark up the screenshot."))}</p>
         <div class="flex gap-2">
           <button data-create class="px-3 py-1.5 rounded bg-blue-600 text-white font-semibold hover:bg-blue-700">${esc(txt("issDockCreate", "Create"))}</button>
           <button data-cancel class="px-3 py-1.5 rounded border border-slate-300 text-slate-600 hover:bg-slate-50">${esc(txt("btnCancel", "Cancel"))}</button>
@@ -497,7 +535,10 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
         key: "dock",
         actions: {
           goTo: (g) => core.goToViewpoint(g),
-          resnap: (g) => core.updateSnapshot(g),
+          // "Update image": a new screenshot of the current view, straight
+          // into the editor (Skip keeps the plain new screenshot)
+          resnap: async (g) => { if (await core.updateSnapshot(g)) markUp(g); },
+          markup: (g) => markUp(g),
           markerMove: (g) => armMarkerPick(g),
           markerDel: (g) => { core.setMarker(g, null); renderMarkers(); render(); },
           markerGoto: (g) => { const p = core.markerOf(g); if (p) flyToPoint(p); },
@@ -537,9 +578,20 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
 
     const openRow = e.target.closest("[data-open]");
     if (openRow) { selected = openRow.dataset.open; creating = false; setTab("detail"); render(); return; }
-    if (e.target.closest("[data-new]")) { creating = true; draft = null; prefill = null; setTab("detail"); render(); return; }
+    if (e.target.closest("[data-new]")) {
+      // a fresh issue: a marker left from an earlier form does not carry over
+      creating = true; draft = null; prefill = null;
+      pendingMarker = null;
+      clearPreviewMarker();
+      setTab("detail");
+      render();
+      autoPlaceMarker();
+      return;
+    }
     if (e.target.closest("[data-cancel]")) {
+      anchorRequest++;   // a pending auto marker must not land after Cancel
       creating = false;
+      if (prefill?.labels?.length) pendingLabels = new Set(); // labels the caller brought
       prefill = null;
       draft = null;
       pendingMarker = null;
@@ -549,7 +601,8 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
       return;
     }
     if (e.target.closest("[data-create]")) {
-      const val = (n) => dock.querySelector(`[data-f="${n}"]`)?.value?.trim();
+      anchorRequest++;   // the issue takes the marker shown now
+      const val =(n) => dock.querySelector(`[data-f="${n}"]`)?.value?.trim();
       const t = await core.createTopic({
         title: val("title"),
         description: val("description"),
@@ -573,6 +626,7 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
       selected = t.guid;
       setTab("detail");
       render();
+      markUp(t.guid);
       return;
     }
     if (e.target.closest("[data-place-marker]")) { armMarkerPick("new"); return; }
@@ -618,8 +672,14 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
         .join("");
     render();
     renderMarkers();
+    // the new-issue preview is hidden with the dock and comes back with it
+    if (creating && pendingMarker) showPreviewMarker(pendingMarker);
   };
-  const close = () => { dock.classList.add("closed"); btn.removeAttribute("active"); };
+  const close = () => {
+    dock.classList.add("closed");
+    btn.removeAttribute("active");
+    clearPreviewMarker();
+  };
 
   // project mode (M4): the author is the project member, and without an
   // upload right on the issues folder the dock is view-only
@@ -660,13 +720,18 @@ export function initBcfDock({ buttonId = "coo-btn-bcf" } = {}) {
   // clash review "Raise issue": open the create form prefilled and linked
   window.addEventListener("coo-bcf-new-from-clash", (e) => {
     const d = e.detail || {};
-    prefill = { title: d.title || "", description: d.description || "", clash: d.clash || null };
+    prefill = { title: d.title || "", description: d.description || "", clash: d.clash || null, labels: Array.isArray(d.labels) ? d.labels.map(String) : [] };
+    // labels the caller brings (Structure check: "Structure check") start ticked
+    pendingLabels = new Set(prefill.labels);
     draft = null;
+    anchorRequest++;   // the clash centre wins over any pending auto marker
+    clearPreviewMarker();
     pendingMarker = d.marker && isFinite(d.marker.x) ? { x: d.marker.x, y: d.marker.y, z: d.marker.z } : null;
     creating = true;
-    open();
+    open();   // shows the preview circle at the clash centre
     setTab("detail");
     render();
+    if (!pendingMarker) autoPlaceMarker();   // clash without a centre
   });
 
   dock.addEventListener("change", (e) => {

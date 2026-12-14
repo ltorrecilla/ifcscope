@@ -25,7 +25,7 @@
 // coords are in the configured drawing units (mm or m).
 // ============================================================
 
-import { mergeCollinearSegments } from "./dxf-geometry.js";
+import { mergeCollinearSegments, weldEndpoints, chainSegments } from "./dxf-geometry.js";
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 const DEFAULT_TEXT_HEIGHT_M = 0.20;         // 20cm in model space
@@ -201,6 +201,58 @@ export function mergeDrawingLines(drawing, opts = {}) {
   return { before: n, after: merged.length };
 }
 
+// ─── Endpoint weld (lines only) ──────────────────────────────────────────────
+// Per layer, snaps line endpoints closer than tol (model meters) to one point,
+// closing hairline corner gaps. Lines that collapse below tol are dropped.
+export function weldDrawingLines(drawing, tol = 5e-4) {
+  const n = Array.isArray(drawing?.lines) ? drawing.lines.length : 0;
+  if (n < 2) return { before: n, after: n, moved: 0, dropped: 0 };
+  const byLayer = new Map();
+  for (const l of drawing.lines) {
+    let segs = byLayer.get(l.layer);
+    if (!segs) { segs = []; byLayer.set(l.layer, segs); }
+    segs.push([l.a, l.b]);
+  }
+  const welded = [];
+  let moved = 0, dropped = 0;
+  for (const [layer, segs] of byLayer) {
+    const r = weldEndpoints(segs, tol);
+    moved += r.moved;
+    dropped += r.dropped;
+    for (const [a, b] of r.segments) welded.push({ layer, a, b });
+  }
+  drawing.lines = welded;
+  return { before: n, after: welded.length, moved, dropped };
+}
+
+// ─── Join into polylines (lines only, DXF S5) ────────────────────────────────
+// Per layer, chains lines that share an endpoint into open or closed
+// polylines (see chainSegments). Joined polylines carry `joined: true`, which
+// the writer turns into linetype generation (dashes run across vertices).
+// Run after the weld: chaining needs exactly equal endpoints.
+export function joinDrawingLines(drawing) {
+  const n = Array.isArray(drawing?.lines) ? drawing.lines.length : 0;
+  if (n < 2) return { before: n, lines: n, polylines: 0 };
+  const byLayer = new Map();
+  for (const l of drawing.lines) {
+    let segs = byLayer.get(l.layer);
+    if (!segs) { segs = []; byLayer.set(l.layer, segs); }
+    segs.push([l.a, l.b]);
+  }
+  const lines = [];
+  let joined = 0;
+  for (const [layer, segs] of byLayer) {
+    const r = chainSegments(segs);
+    for (const [a, b] of r.segments) lines.push({ layer, a, b });
+    for (const pl of r.polylines) {
+      drawing.polylines.push({ layer, points: pl.points, closed: pl.closed, joined: true });
+      joined++;
+    }
+  }
+  drawing.lines = lines;
+  return { before: n, lines: lines.length, polylines: joined };
+}
+
 // ─── Finalize: compute bbox + apply transform ────────────────────────────────
 /**
  * Computes the raw bbox of the drawing, derives a transform from
@@ -213,10 +265,26 @@ export function finalizeDrawing(drawing) {
   if (drawing.finalized) return drawing;
 
   // 0. Fuse touching collinear segments per layer (lines only), on raw coords.
-  if (drawing.outputConfig?.mergeLines !== false) {
+  const doMerge = drawing.outputConfig?.mergeLines !== false;
+  if (doMerge) {
     const m = mergeDrawingLines(drawing);
     if (m.before !== m.after) {
       console.log(`[drawing] merged collinear lines: ${m.before} → ${m.after}`);
+    }
+  }
+  // 0b. Weld near-coincident endpoints per layer, then re-merge if anything moved.
+  if (drawing.outputConfig?.weldLines !== false) {
+    const w = weldDrawingLines(drawing);
+    if (w.moved || w.dropped) {
+      console.log(`[drawing] welded endpoints: ${w.moved} moved, ${w.dropped} slivers dropped`);
+      if (doMerge) mergeDrawingLines(drawing);
+    }
+  }
+  // 0c. Join touching lines of one layer into polylines (setting, default on).
+  if (drawing.outputConfig?.joinPolylines !== false) {
+    const j = joinDrawingLines(drawing);
+    if (j.polylines) {
+      console.log(`[drawing] joined lines into polylines: ${j.before} lines → ${j.lines} lines + ${j.polylines} polylines`);
     }
   }
 
@@ -328,6 +396,7 @@ export function drawingStats(drawing) {
     layerCount: drawing.layers.size,
     lineCount: drawing.lines.length,
     polylineCount: drawing.polylines.length,
+    joinedPolylineCount: drawing.polylines.filter((p) => p.joined).length,
     textCount: drawing.texts.length,
     bbox: drawing.bbox,
     transform: drawing.transform,
@@ -568,6 +637,63 @@ export function _testDrawing() {
     ok(approx(d.lines[0].a[0], 1) && approx(d.lines[0].a[1], -1), "rotate: A");
     ok(approx(d.lines[0].b[0], 1) && approx(d.lines[0].b[1], 1), "rotate: B");
     ok(approx(d.texts[0].position.x, 1) && approx(d.texts[0].position.y, 1), "rotate: text pos");
+  }
+
+  // 19. finalize welds a 0.2 mm corner gap per layer, not across layers
+  {
+    const mk = (extra) => createDrawing({
+      storeyName: "x", filename: "x.dxf",
+      outputConfig: { units: "m", origin: "world", mode: "model", ...extra },
+    });
+    const wall = { name: "A-WALL", color: "#000000" };
+    const cut = { name: "A-WALL-CUT", color: "#000000" };
+    const d = mk({ joinPolylines: false }); // weld alone: keep the two lines
+    addEdges(d, [[[0, 0], [1, 0]], [[1.0002, 0.0001], [1, 1]]], wall);
+    addEdges(d, [[[1.0001, 0], [2, 0]]], cut);
+    finalizeDrawing(d);
+    const w = d.lines.filter((l) => l.layer === "A-WALL");
+    const c = d.lines.filter((l) => l.layer === "A-WALL-CUT");
+    const corner = w.length === 2 && w.some((l) => w.some((m) =>
+      m !== l && [l.a, l.b].some((p) => [m.a, m.b].some((q) => p[0] === q[0] && p[1] === q[1]))));
+    ok(corner, "finalize: wall corner welded");
+    ok(c.length === 1 && c[0].a[0] === 1.0001, "finalize: other layer not welded");
+
+    const off = mk({ weldLines: false, joinPolylines: false });
+    addEdges(off, [[[0, 0], [1, 0]], [[1.0002, 0.0001], [1, 1]]], wall);
+    finalizeDrawing(off);
+    ok(off.lines.some((l) => l.a[0] === 1.0002 || l.b[0] === 1.0002), "finalize: weldLines:false skips weld");
+  }
+
+  // 20. finalize joins touching lines of one layer into polylines (S5)
+  {
+    const mk = (extra) => createDrawing({
+      storeyName: "x", filename: "x.dxf",
+      outputConfig: { units: "m", origin: "world", mode: "model", ...extra },
+    });
+    const wall = { name: "A-WALL", color: "#000000" };
+    const hidden = { name: "A-WALL-HIDDEN", color: "#000000" };
+    const square = [[[0, 0], [1, 0]], [[1, 0], [1, 1]], [[1, 1], [0, 1]], [[0, 1], [0, 0]]];
+    const d = mk({});
+    addEdges(d, square, wall);
+    addEdges(d, [[[5, 0], [6, 0]], [[6, 0], [6, 1]]], hidden);
+    addEdges(d, [[[9, 9], [9, 10]]], wall);
+    addClosedRing(d, [[0, 0], [3, 0], [3, 3]], { name: "A-AREA", color: "#000000" });
+    finalizeDrawing(d);
+    const joined = d.polylines.filter((p) => p.joined);
+    const sq = joined.find((p) => p.layer === "A-WALL");
+    const open = joined.find((p) => p.layer === "A-WALL-HIDDEN");
+    ok(joined.length === 2, `join: 2 joined polylines (got ${joined.length})`);
+    ok(sq && sq.closed && sq.points.length === 4, "join: square → closed, 4 points");
+    ok(open && !open.closed && open.points.length === 3, "join: L on its own layer → open, 3 points");
+    ok(d.lines.length === 1 && d.lines[0].layer === "A-WALL", "join: lone segment stays a line");
+    ok(d.polylines.some((p) => !p.joined && p.layer === "A-AREA"), "join: room polyline untouched");
+    const s = drawingStats(d);
+    ok(s.joinedPolylineCount === 2 && s.polylineCount === 3, "join: stats count joined polylines");
+
+    const off = mk({ joinPolylines: false });
+    addEdges(off, square, wall);
+    finalizeDrawing(off);
+    ok(off.lines.length === 4 && off.polylines.length === 0, "join: joinPolylines:false keeps lines");
   }
 
   console.log(`[drawing] ${pass}/${pass + fail} tests passed`);

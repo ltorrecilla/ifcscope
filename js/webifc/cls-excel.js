@@ -5,26 +5,72 @@ export { appendContactsSheet };   // panel needs it for the project-mode dual wr
 // ------------------------------------------------------------
 // Export (styled, ext-excel conventions, needs the style-capable
 // SheetJS bundle already loaded by the app):
-//   INFO    — project, date, sets overview (pair, tolerance,
-//             ranAt, counts, stale note)
+//   INFO    — project, date, "Last run" line, sets overview (pair,
+//             tolerance, ranAt, counts, stale note)
 //   MATRIX  — models × models lower-triangle grid, open/total
 //   CLASHES — one row per clash: pair key, clash key, model /
 //             class / GlobalId per side, priority, depth mm,
-//             volume, center XYZ, status, comment
+//             volume, center XYZ, method, relation, status, comment,
+//             zone (names of the zones holding the clash centre,
+//             opts.zoneOf(c, set); empty without zones), issues (the
+//             issue numbers linked to the clash; opts.issueOf(pairKey,
+//             key) -> list, default: the live issue core)
+//   STRUCTURE - Structure check findings (P10 A11), only when the store
+//             holds a Structure check: kind, storey, both sides, the
+//             measurements, issues (rows from cls-excel-structure.js);
+//             INFO gets one overview line per ARC x STR pair
 //
 // Import: reads the CLASHES sheet and applies STATUS + COMMENT
 // by (Pair Key, Clash Key) through store.applyImportedStatuses —
 // geometry columns are ignored on purpose (the app re-runs are
-// the truth; Excel is the review medium).
+// the truth; Excel is the review medium). The STRUCTURE sheet is
+// not read back (Release 1).
 // ============================================================
 
 import { splitPairKey, pairKeyOf, setCounts, CLS_STATUSES } from "./cls-store.js";
 import { sortedPairKey } from "./cls-engine.js";
 import { priorityOf } from "./cls-panel.js";
+import { BUILTIN_RULES } from "./cls-rules.js";
+import { clashTypeOf, CLASH_TYPE_NAMES } from "./cls-type.js";
+import { lastRunLine } from "./cls-last-run.js";
+import { issueCell, liveIssueOf, structureInfoRows, structureSheetRows, STRUCTURE_WIDTHS } from "./cls-excel-structure.js";
 
-export const CLS_BUILD = 3;
+export const CLS_BUILD = 13; // v13: MATRIX diagonal shows a model against itself (clash within one model); v12: INFO pair table "Excluded names" column (last column; terms of each pair's run); v11: Issues column (linked issue numbers, opts.issueOf), STRUCTURE sheet and INFO lines for Structure check findings (cls-excel-structure.js, P10 A11); v10: Zone column (zone names from the panel, opts.zoneOf, zones plan S5; export only); v9: "Last run: <date> - <pairs, clashes, duration>" line in INFO; v8: Type column (clash type, cls-type.js) after Weight; v7: Priority from depth + class-pair weight, Weight column; v6: Rule column uses the current rule list (custom names); v5: Expected status count (INFO) and Rule column; v4: Relation column (crossing / A inside B / B inside A / duplicate)
 
-const HDR = "FF1E3A8A"; // header fill (ext dark blue family)
+// Relation column text (export only, never read back on import).
+// Empty = unknown: box-only result or a run before engine v17.
+function relationLabel(c) {
+  if (c.relation === "crossing") return "crossing";
+  if (c.relation === "embedded") return c.inner === "a" ? "A inside B" : c.inner === "b" ? "B inside A" : "embedded";
+  if (c.relation === "duplicate") return "duplicate";
+  return "";
+}
+// Zone column: zone names, "" when no zone holds the clash or no zoneOf.
+function zoneCell(zoneOf, c, set) {
+  return typeof zoneOf === "function" ? String(zoneOf(c, set) || "") : "";
+}
+// Issues column: "#12, #15 (closed)", empty without issues or issueOf.
+function issuesCell(issueOf, set, c) {
+  return typeof issueOf === "function" ? issueCell(issueOf(set.pairKey, c.key)) : "";
+}
+// Priority + Weight columns (step 5): the priority the clash list shows
+// (depth shifted by the class-pair weight) and the weight that applied
+// (High / Medium / Low; Medium also when no weight row matches).
+function prioCells(store, c, set) {
+  const sev = store?.severityOf?.(c, set);
+  if (!sev) return [priorityOf(c.depth), "Medium"];
+  return [sev.priority, sev.weight === "high" ? "High" : sev.weight === "low" ? "Low" : "Medium"];
+}
+// Rule column: the rule's name as stored (built-in names in English, the
+// data language, like statuses); empty for statuses set by people. A rule
+// deleted since shows its id. Export only.
+function ruleLabel(c, store) {
+  if (!c.rule) return "";
+  const r = store?.ruleById?.(c.rule) || BUILTIN_RULES.find((x) => x.id === c.rule);
+  return r?.name || c.rule;
+}
+
+const HDR ="FF1E3A8A"; // header fill (ext dark blue family)
 const HDR_FONT = { color: { rgb: "FFFFFFFF" }, bold: true };
 
 function styleHeaderRow(XLSX, ws, cols, r = 0) {
@@ -35,12 +81,21 @@ function styleHeaderRow(XLSX, ws, cols, r = 0) {
   }
 }
 
-export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null } = {}) {
+// INFO line for the whole run (English, like the rest of the sheet).
+// Returns [] when the store knows no run date at all.
+function lastRunRows(store, sets) {
+  const newestPair = Math.max(0, ...sets.map((s) => +s.ranAt || 0));
+  const line = lastRunLine(store.getLastRun?.(), undefined, newestPair);
+  return line ? [[line]] : [];
+}
+
+export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null, zoneOf = null, issueOf = liveIssueOf() } = {}) {
   const wb = XLSX.utils.book_new();
   const sets = store.listSets();
+  const alnSets = store.listStructureSets?.() || [];
 
   // ---------- INFO ----------
-  const pairHeader = ["Pair", "Tolerance (mm)", "Engine", "Class-pair skips", "Last run", "Total", "New", "Active", "Accepted", "Resolved"];
+  const pairHeader = ["Pair", "Tolerance (mm)", "Engine", "Class-pair skips", "Last run", "Total", "New", "Active", "Accepted", "Expected", "Resolved", "Excluded names"];
   const info = [
     ["liteAECO — Clash Detection Export"],
     // Project mode: row 2 is the sniffable identifier (same contract as
@@ -48,6 +103,10 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
     // any later session can tell WHAT this report is and WHICH exact
     // model versions produced it, independent of the file name.
     ...(cde ? [["Clash Report"], ["Federation:", cde.federationName || "", cde.federationId || ""]] : []),
+    // when the results were made; below the sniffed rows (hub-models
+    // reads rows 1-2 by position). Older results without a run record
+    // fall back to the newest pair date.
+    ...lastRunRows(store, sets),
     ...projectInfoRows(),
     [],
     pairHeader,
@@ -64,8 +123,19 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
       "v" + (s.engine || 1),
       s.skipPairs ? "yes" : "no",
       s.ranAt ? new Date(s.ranAt).toISOString() : "",
-      c.total, c.New, c.Active, c.Accepted, c.Resolved,
+      c.total, c.New, c.Active, c.Accepted, c.Expected, c.Resolved,
+      // name / type terms of the pair's run (cls-names.js; "" = none)
+      (s.excludedNames || []).join(", "),
     ]);
+  }
+
+  // Structure check pairs (A11): one line each, under the clash pairs.
+  let alnHeaderRow = -1, alnHeaderLen = 0;
+  if (alnSets.length) {
+    const ov = structureInfoRows(alnSets);
+    info.push([], ov.header, ...ov.rows);
+    alnHeaderRow = info.length - 1 - ov.rows.length;
+    alnHeaderLen = ov.header.length;
   }
 
   // MODELS: the file IDENTITY each result was produced from. Size and the
@@ -73,8 +143,8 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
   // model has been updated since the run — the same fingerprint the app
   // uses to flag a pair as stale.
   const seen = new Map();
-  for (const s of sets) {
-    for (const fp of [s.modelA, s.modelB]) {
+  for (const s of [...sets, ...alnSets]) {
+    for (const fp of [s.modelA, s.modelB, s.arc, s.str]) {
       if (!fp?.fileName || seen.has(fp.fileName)) continue;
       seen.set(fp.fileName, { fp, ranAt: s.ranAt });
     }
@@ -107,6 +177,7 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
   styleHeaderRow(XLSX, wsInfo, pairHeader.length, pairHeaderRow);
   styleHeaderRow(XLSX, wsInfo, 4, modelHeaderRow);
   if (fpHeaderRow >= 0) styleHeaderRow(XLSX, wsInfo, 3, fpHeaderRow);
+  if (alnHeaderRow >= 0) styleHeaderRow(XLSX, wsInfo, alnHeaderLen, alnHeaderRow);
   XLSX.utils.book_append_sheet(wb, wsInfo, "INFO");
 
   // ---------- MATRIX (lower triangle, open/total) ----------
@@ -118,7 +189,8 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
   for (let i = 0; i < names.length; i++) {
     const row = [names[i]];
     for (let j = 0; j < names.length; j++) {
-      if (j >= i) { row.push(""); continue; }
+      // diagonal: a model against itself (clash within one model), when run
+      if (j > i) { row.push(""); continue; }
       const set = sets.find((s) => {
         const { a, b } = splitPairKey(s.pairKey);
         return (a === names[i] && b === names[j]) || (a === names[j] && b === names[i]);
@@ -137,9 +209,9 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
     "ID", "Status", "Comment",
     "Model A", "Class A", "Name A", "Type A", "Level A", "GlobalId A",
     "Model B", "Class B", "Name B", "Type B", "Level B", "GlobalId B",
-    "Priority", "Depth (mm)", "Volume (m3)",
+    "Priority", "Weight", "Type", "Depth (mm)", "Volume (m3)",
     "Center X", "Center Y", "Center Z",
-    "Method",
+    "Method", "Relation", "Rule", "Zone", "Issues",
     "Pair Key", "Clash Key", // technical, kept for exact re-import; last so reviewers see people-facing columns first
   ];
   const rows = [header];
@@ -150,13 +222,14 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
         c.num || "", c.status || "New", c.comment || "",
         a, c.a.cls || "", c.a.name || "", c.a.type || "", c.a.storey || "", c.a.guid || "",
         b, c.b.cls || "", c.b.name || "", c.b.type || "", c.b.storey || "", c.b.guid || "",
-        priorityOf(c.depth),
+        ...prioCells(store, c, s), CLASH_TYPE_NAMES[clashTypeOf(c)],
         Math.round((c.depth || 0) * 1000),
         Number((c.volume || 0).toFixed(4)),
         Number((c.center?.[0] ?? 0).toFixed(3)),
         Number((c.center?.[1] ?? 0).toFixed(3)),
         Number((c.center?.[2] ?? 0).toFixed(3)),
-        c.method === "tri" ? "geometry" : "box only",
+        c.method === "tri" ? "geometry" : "box only", relationLabel(c), ruleLabel(c, store), zoneCell(zoneOf, c, s),
+        issuesCell(issueOf, s, c),
         s.pairKey, c.key,
       ]);
     }
@@ -166,9 +239,9 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
     { wch: 7 }, { wch: 10 }, { wch: 40 },
     { wch: 30 }, { wch: 16 }, { wch: 26 }, { wch: 20 }, { wch: 12 }, { wch: 24 },
     { wch: 30 }, { wch: 16 }, { wch: 26 }, { wch: 20 }, { wch: 12 }, { wch: 24 },
-    { wch: 9 }, { wch: 11 }, { wch: 11 },
+    { wch: 9 }, { wch: 9 }, { wch: 16 }, { wch: 11 }, { wch: 11 },
     { wch: 10 }, { wch: 10 }, { wch: 10 },
-    { wch: 10 },
+    { wch: 10 }, { wch: 12 }, { wch: 40 }, { wch: 24 }, { wch: 22 },
     { wch: 55 }, { wch: 48 },
   ];
   // Status column: data validation dropdown so reviewers pick valid values
@@ -182,6 +255,23 @@ export function buildClashWorkbook(store, XLSX, { projectName = "", cde = null }
   wsCl["!freeze"] = { xSplit: 3, ySplit: 1 };
   styleHeaderRow(XLSX, wsCl, header.length, 0);
   XLSX.utils.book_append_sheet(wb, wsCl, "CLASHES");
+
+  // ---------- STRUCTURE (P10 A11) ----------
+  if (alnSets.length) {
+    const srows = structureSheetRows(alnSets, { issueOf });
+    const wsSt = XLSX.utils.aoa_to_sheet(srows);
+    wsSt["!cols"] = STRUCTURE_WIDTHS.map((wch) => ({ wch }));
+    if (srows.length > 1) {
+      wsSt["!dataValidation"] = [{
+        sqref: "B2:B" + srows.length,
+        type: "list", allowBlank: true, formula1: '"' + CLS_STATUSES.join(",") + '"',
+      }];
+    }
+    wsSt["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(0, srows.length - 1), c: srows[0].length - 1 } }) };
+    wsSt["!freeze"] = { xSplit: 4, ySplit: 1 };
+    styleHeaderRow(XLSX, wsSt, srows[0].length, 0);
+    XLSX.utils.book_append_sheet(wb, wsSt, "STRUCTURE");
+  }
 
   return wb;
 }
@@ -202,12 +292,12 @@ export function exportClashWorkbook(store, XLSX, opts = {}) {
 // ------------------------------------------------------------
 // CSV fallback for low-memory machines: same columns as the CLASHES
 // sheet, written as text (no cell objects), UTF-8 BOM for umlauts.
-export function exportClashCsv(store) {
+export function exportClashCsv(store, { zoneOf = null, issueOf = liveIssueOf() } = {}) {
   const header = [
     "ID", "Status", "Comment",
     "Model A", "Class A", "Name A", "Type A", "Level A", "GlobalId A",
     "Model B", "Class B", "Name B", "Type B", "Level B", "GlobalId B",
-    "Priority", "Depth (mm)", "Volume (m3)", "Center X", "Center Y", "Center Z", "Method",
+    "Priority", "Weight", "Type", "Depth (mm)", "Volume (m3)", "Center X", "Center Y", "Center Z", "Method", "Relation", "Rule", "Zone", "Issues",
     "Pair Key", "Clash Key",
   ];
   const escCsv = (v) => {
@@ -223,9 +313,10 @@ export function exportClashCsv(store) {
         c.num || "", c.status || "New", c.comment || "",
         a, c.a.cls || "", c.a.name || "", c.a.type || "", c.a.storey || "", c.a.guid || "",
         b, c.b.cls || "", c.b.name || "", c.b.type || "", c.b.storey || "", c.b.guid || "",
-        priorityOf(c.depth), Math.round((c.depth || 0) * 1000), Number((c.volume || 0).toFixed(4)),
+        ...prioCells(store, c, s), CLASH_TYPE_NAMES[clashTypeOf(c)], Math.round((c.depth || 0) * 1000), Number((c.volume || 0).toFixed(4)),
         Number((c.center?.[0] ?? 0).toFixed(3)), Number((c.center?.[1] ?? 0).toFixed(3)), Number((c.center?.[2] ?? 0).toFixed(3)),
-        c.method === "tri" ? "geometry" : "box only",
+        c.method === "tri" ? "geometry" : "box only", relationLabel(c), ruleLabel(c, store), zoneCell(zoneOf, c, s),
+        issuesCell(issueOf, s, c),
         s.pairKey, c.key,
       ].map(escCsv).join(","));
       rows++;

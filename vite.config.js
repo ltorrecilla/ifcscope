@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 
-// Built page: tools/ifc-viewer-audit.html (renamed from ifc-audit.html, 2026-09).
+// Built page: tools/ifcscope.html (was ifc-viewer-audit.html until 2026-11-18,
+// ifc-audit.html until 2026-09).
 // Deployed under root/: the page in root/tools/, its code in root/src/.
 // root/src/ holds the 3D viewer's files ONLY. The Project Hub's issues module
 // is a separate build (vite.hub.config.js -> root/js/hub/hub-bcf-bundle.js),
@@ -16,17 +17,33 @@ import { defineConfig } from 'vite';
 //     thread). Delete the old root/src/worker-*.mjs files when you copy dist/.
 //   - assetsDir 'src': anything Vite names by its own default (a nested
 //     worker, for example) lands in src/ too, never in a stray assets/.
-const PAGE = 'ifc_viewer_audit';
+const PAGE = 'ifc-scope';
 
 export default defineConfig({
   base: '/',
+  // Keep the gizmo on the same Timer implementation in dev and production.
+  optimizeDeps: { include: ['three-mesh-bvh'], exclude: ['three-viewport-gizmo'] },
+  plugins: [{
+    name: 'viewport-gizmo-timer',
+    enforce: 'pre',
+    transform: {
+      filter: { id: /\/three-viewport-gizmo\/dist\/three-viewport-gizmo\.js(?:\?.*)?$/ },
+      handler(code) {
+        // Gizmo 2.2.0 starts a clock per axis snap. Timer resets at the
+        // same point and needs one explicit update per animation step.
+        return code.replace('Clock as ', 'Timer as ')
+          .replace('this._clock.start()', 'this._clock.reset()')
+          .replace('this._clock.getDelta()', 'this._clock.update().getDelta()');
+      },
+    },
+  }],
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     cssCodeSplit: false,
     assetsDir: 'src', // CHANGED: default was 'assets'
     rollupOptions: {
-      input: { [PAGE]: 'tools/ifc-viewer-audit.html' },
+      input: { [PAGE]: 'tools/ifcscope.html' },
       output: {
         entryFileNames: `src/${PAGE}-script.js`,
         chunkFileNames: `src/${PAGE}-[name].js`,

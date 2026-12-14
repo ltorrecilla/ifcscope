@@ -27,7 +27,7 @@
 
 import { setScrollLock, enterAuditLayout, hideAppSections, hideAuditPeers, isVisible } from './viewer-layout.js';
 
-export const EXT_BUILD = 13; // 13: files renamed with hyphens (ext-*.js), no behaviour change. 12: ext-boot.js joins the set at its current value. A failed start no longer stops the page (markExtUnavailable).
+export const EXT_BUILD = 21; // 21: close button next to the search box while docked (btnDockClose). 20: the External Data dock claims the shared bottom slot (window.__bottomDock, P9 C2), no pairwise undock code. 19: External Data colours take the shared paint owner (one painter at a time, classifier plan S7). 18: row merge undo/redo per value, row-delete undo keeps fresh derived values (B7). 17: derived (relationships) writes bypass undo history (store.withoutHistory, B4). 16: writeSystemRows keeps the same GlobalId of two models as two rows (B2). 15: replaceSystemGroup, a relationships run or file read-back replaces all rows of its use case (no stale rows). 14: model scope menu lists loaded models only (stored models of earlier sessions, project and relationships files hidden). 13: files renamed with hyphens (ext-*.js), no behaviour change. 12: ext-boot.js joins the set at its current value. A failed start no longer stops the page (markExtUnavailable).
 
 const $ = (id) => document.getElementById(id);
 // UI text: window.t from common.js (current language, English fallback)
@@ -158,10 +158,7 @@ export async function initExtBoot({ audit, ensureParsed }) {
     const es = $('externalSection');
     es.classList.remove('hidden', 'ext-dock'); es.classList.add('flex'); es.style.display = 'flex';
     // leaving dock mode: reassemble toolbar+grid inside the tab mount
-    if (extDocked) {
-      extDocked = false;
-      const b = $('ext-btn-dock'); if (b) b.classList.remove('active');
-    }
+    if (extDocked) setExtDocked(false);
     $('ext-dock-top').classList.add('hidden');
     extPanel.dockLayout(false);
     ['nav-setup', 'nav-tree', 'nav-viewer', 'nav-quality', 'nav-explorer']
@@ -196,8 +193,8 @@ export async function initExtBoot({ audit, ensureParsed }) {
     if (es) { es.classList.remove('ext-dock'); es.style.display = 'none'; es.classList.add('hidden'); es.classList.remove('flex'); }
     navExt.classList.remove('active');
     // dropping out of dock too, so the viewer button doesn't stay lit
-    extDocked = false;
-    if (extDockBtn) extDockBtn.classList.remove('active');
+    if (extDocked) setExtDocked(false);
+    else if (extDockBtn) extDockBtn.classList.remove('active');
   }
   // let the built-in tab switchers (defined before this IIFE) hide us.
   // Wrapped: an error in panel plumbing must never break tab navigation.
@@ -232,9 +229,26 @@ export async function initExtBoot({ audit, ensureParsed }) {
   let extDocked = false;
   const extDockBtn = $('ext-btn-dock');
 
+  // Dock state and the shared bottom slot (P9 C2, replaces the pairwise
+  // undock code with the qcp explorer): docking claims the slot, another
+  // panel's claim runs undockForOther, undocking releases it.
+  // Returns the claim: it settles once the previous panel has undocked.
+  function setExtDocked(on) {
+    extDocked = on;
+    if (extDockBtn) extDockBtn.classList.toggle('active', on);
+    if (on) return Promise.resolve(window.__bottomDock?.claim?.('external', undockForOther));
+    window.__bottomDock?.release?.('external');
+    return Promise.resolve();
+  }
+  function undockForOther() {
+    if (!extDocked) return;
+    setExtDocked(false);
+    clearExtDock();
+  }
+
   async function applyExtDock() {
     if (!extPanel.hasSource) {
-      if (!(await ensureParsed())) { extDocked = false; extDockBtn && extDockBtn.classList.remove('active'); return; }
+      if (!(await ensureParsed())) { setExtDocked(false); return; }
       extPanel.attachTextModel(audit.model, modelKeyOf(null, null), { sessionKey: modelSessionKey(null, null) });
     }
     const es = $('externalSection'), top = $('ext-dock-top');
@@ -252,26 +266,20 @@ export async function initExtBoot({ audit, ensureParsed }) {
     requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   }
 
-  if (extDockBtn) extDockBtn.addEventListener('click', () => {
-    if (navExt.disabled) return;
-    extDocked = !extDocked;
-    extDockBtn.classList.toggle('active', extDocked);
-    if (extDocked) {
-      // one bottom panel at a time: undock the qcp explorer if active
-      const qcpBtn = $('qcp-btn-explorer-dock');
-      if (qcpBtn && qcpBtn.classList.contains('active')) qcpBtn.click();
-      if (isVisible($('viewer-3d-section'))) applyExtDock();
-    } else {
-      clearExtDock();
-    }
+  // close button in the docked toolbar (ext-panel.js btnDockClose, shown
+  // only inside #ext-dock-top): same as turning the dock button off
+  $('ext-dock-top')?.addEventListener('click', (e) => {
+    if (!e.target.closest('[data-ref="btnDockClose"]') || !extDocked) return;
+    setExtDocked(false);
+    clearExtDock();
   });
-  // and the reverse: docking the qcp explorer undocks us
-  $('qcp-btn-explorer-dock') && $('qcp-btn-explorer-dock').addEventListener('click', () => {
-    if ($('qcp-btn-explorer-dock').classList.contains('active') && extDocked) {
-      extDocked = false;
-      extDockBtn && extDockBtn.classList.remove('active');
-      clearExtDock();
-    }
+
+  if (extDockBtn) extDockBtn.addEventListener('click', async () => {
+    if (navExt.disabled) return;
+    if (extDocked) { setExtDocked(false); clearExtDock(); return; }
+    // one bottom panel at a time: the previous one undocks first
+    await setExtDocked(true);
+    if (extDocked && isVisible($('viewer-3d-section'))) applyExtDock();
   });
 
   // drag-to-resize (mirror of the qcp dock resizer)

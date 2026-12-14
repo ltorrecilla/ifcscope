@@ -85,6 +85,7 @@ const STATE = {
     sheetSize: "A1",      // "A0" | "A1" | "A2" | "A3" | "A4"
     scale: 100,           // denominator: 50, 100, 200, 500
     hiddenLines: true,    // always on — hidden edges are fused into each class's main layer
+    joinPolylines: true,  // touching lines of one layer → one LWPOLYLINE (S5)
     filenameTemplate: "{project}_{storey}_{date}",
     facadeFilenameTemplate: "{project}_{facade}_{date}",
     filenameSeparator: "_",          // "_" or "-" — used when clicking a token
@@ -2392,6 +2393,14 @@ function renderStep4() {
       </label>
     </div>
 
+    <label class="dxf-check dxf-checkbox-row dxf-join-row">
+      <input type="checkbox" data-join-polylines ${c.joinPolylines !== false ? "checked" : ""} />
+      <span>
+        <strong>${escape(tt("dxfJoinPolylines", "Join lines into polylines"))}</strong>
+        <span class="dxf-checkbox-sub">${escape(tt("dxfJoinPolylinesSub", "Touching lines on one layer become one polyline. Off: separate lines."))}</span>
+      </span>
+    </label>
+
     ${(() => {
       // Paper-sheet mode hidden — coming in a future update. Force model space
       // so stale state (older session / loaded settings) can't strand the UI.
@@ -2458,6 +2467,9 @@ function wireStep4() {
   body.querySelector("[data-origin]")?.addEventListener("change", (e) => {
     c.origin = e.target.value;
     refreshNav();
+  });
+  body.querySelector("[data-join-polylines]")?.addEventListener("change", (e) => {
+    c.joinPolylines = e.target.checked;
   });
 
   // Drawing mode radios (kept as radios for the paper/model distinction)
@@ -2750,6 +2762,7 @@ function renderOutputSummaryCard(config) {
     [tt("dxfUnits", "Units"), o.units === "mm" ? tt("dxfMillimeters", "Millimeters") : tt("dxfMeters", "Meters")],
     [tt("dxfOriginShort", "Origin"), o.origin === "storey" ? tt("dxfOriginStorey", "Storey-local (0, 0 per floor)") : tt("dxfOriginWorld", "World (absolute)")],
     [tt("dxfMode", "Mode"), o.mode === "paper" ? tt("dxfModePaper", "Paper · {size} · 1 : {scale}", { size: o.sheetSize, scale: o.scale }) : tt("dxfModeModel", "Model space (raw)")],
+    [tt("dxfLinesShort", "Lines"), o.joinPolylines !== false ? tt("dxfLinesJoined", "Joined into polylines") : tt("dxfLinesSeparate", "Separate lines")],
     [tt("dxfPlanOrientation", "Plan orientation"), planOrient],
     [tt("dxfFacadesShort", "Façades"), facadeNames],
     [PLAN_FN, fileSample],
@@ -3336,6 +3349,7 @@ function collectStep4Result() {
     origin: c.origin,
     mode: c.mode,
     hiddenLines: true,   // always on — fused into main layers by the engine
+    joinPolylines: c.joinPolylines !== false,
     filenameTemplate: c.filenameTemplate,
     facadeFilenameTemplate: c.facadeFilenameTemplate,
     projectName: STATE.projectName,
@@ -4031,6 +4045,7 @@ const CSS = `
   font-size: 12px;
 }
 .dxf-checkbox-row > input[type="checkbox"] { margin: 3px 0 0; flex-shrink: 0; }
+.dxf-join-row { margin-top: 14px; }
 .dxf-checkbox-row > span {
   display: flex; flex-direction: column; gap: 3px;
 }

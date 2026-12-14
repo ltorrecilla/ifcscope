@@ -1,5 +1,7 @@
 import { narrowVerify, CLS_ENGINE_VERSION, CLS_NARROW_BUILD } from "./cls-narrow.js";
 import { turnedOverlap } from "./cls-turned.js";
+import { yieldToHost } from "./cls-yield.js";
+import { selfSkip, selfRulesSig } from "./cls-self.js";
 export { CLS_ENGINE_VERSION, CLS_NARROW_BUILD };
 
 // ============================================================
@@ -21,7 +23,7 @@ export { CLS_ENGINE_VERSION, CLS_NARROW_BUILD };
 // progress callback and cancel token.
 // ============================================================
 
-export const CLS_BUILD = 6; // v6: building-grid (turned) boxes as a second box test on rotated buildings (cls-turned.js); v5: un-bake getBoxes (fragments returns WORLD boxes); v4: per-pair relative transform
+export const CLS_BUILD = 8; // v8: self mode (opts.self, one model against itself: each pair once, self rules from cls-self.js, one key prefix for elements without GlobalId); v7: broad-phase yield through yieldToHost (background tabs not throttled); v6: building-grid (turned) boxes as a second box test on rotated buildings (cls-turned.js); v5: un-bake getBoxes (fragments returns WORLD boxes); v4: per-pair relative transform
 
 export const CLS_DEFAULT_TOLERANCE = 0.01; // meters (10 mm)
 export const CLS_DEFAULT_CELL = 1.0; // meters, fallback spatial hash cell
@@ -290,8 +292,15 @@ function candidatesInto(hash, box, visited, epoch, out) {
 // pair run
 // items: [{ localId, guid, cls, box }]
 // opts: { tolerance, cell, chunk, onProgress(pct), token:{cancelled} }
+// opts.self: { parentOf?: Map } = one model against itself
+// (.claude/cls-self-clash-plan.md S3): B is A's own list, each element
+// pair is tested once (A index < B index), selfSkip() leaves out the
+// element itself, parent x part, parts of one parent and the self skip
+// list; no transform (same model).
 // ------------------------------------------------------------
 export async function runPairClash(itemsA, itemsB, opts = {}) {
+  const self = opts.self ? { parentOf: opts.self.parentOf instanceof Map ? opts.self.parentOf : null } : null;
+  if (self) itemsB = itemsA;
   const tolerance = opts.tolerance ?? CLS_DEFAULT_TOLERANCE;
   // adaptive unless the caller pins a cell (tests, tuning)
   const cell = opts.cell ?? adaptiveCell(itemsA, itemsB);
@@ -309,11 +318,12 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
   // turned boxes do not touch: such elements cannot touch either.
   const turned = opts.turned?.A instanceof Map && opts.turned?.B instanceof Map ? opts.turned : null;
   let turnedRejected = 0;
+  let skippedBySelf = 0;
   // relative transform B -> A data space (null/identity = unmoved pair).
   // Boxes are carried over here; triangles are carried over in the worker.
   // Element identity (localId/guid/attributes) is untouched.
   const transform =
-    Array.isArray(opts.transform) && opts.transform.length === 16 && !mat4IsIdentity(opts.transform)
+    !self && Array.isArray(opts.transform) && opts.transform.length === 16 && !mat4IsIdentity(opts.transform)
       ? mat4Quantize(opts.transform)
       : null;
   if (transform) itemsB = itemsB.map((it) => ({ ...it, box: transformBox(it.box, transform) }));
@@ -334,8 +344,14 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
       const eb = itemsB[j];
       candidatesInto(hash, eb.box, visited, ++epoch, candIdx);
       for (let k = 0; k < candIdx.length; k++) {
+        // self: one list, each pair once (A index < B index), never itself
+        if (self && candIdx[k] >= j) continue;
         const ea = itemsA[candIdx[k]];
         if (ea.guid && eb.guid && ea.guid === eb.guid) continue; // same element
+        if (self && selfSkip(ea, eb, self.parentOf)) {
+          skippedBySelf++;
+          continue;
+        }
         if (skipPairs && skipPairs.has(classPairKey(ea.cls, eb.cls))) {
           skippedByClass++;
           continue;
@@ -348,7 +364,11 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
           if (ta && tb && !turnedOverlap(ta, tb)) { turnedRejected++; continue; }
         }
         clashes.push({
-          key: sortedPairKey(ea.guid || "a" + ea.localId, eb.guid || "b" + eb.localId),
+          // self: one prefix for elements without GlobalId, so the key
+          // does not depend on which side the element came from
+          key: self
+            ? sortedPairKey(ea.guid || "e" + ea.localId, eb.guid || "e" + eb.localId)
+            : sortedPairKey(ea.guid || "a" + ea.localId, eb.guid || "b" + eb.localId),
           a: { localId: ea.localId, guid: ea.guid, cls: ea.cls, name: ea.name || "", type: ea.type || "", storey: ea.storey || "" },
           b: { localId: eb.localId, guid: eb.guid, cls: eb.cls, name: eb.name || "", type: eb.type || "", storey: eb.storey || "" },
           depth: ov.depth,
@@ -363,7 +383,7 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
     // clamp nested setTimeout(0) to ~4ms, so a yield per chunk was
     // pure sleeping on large sets (QW4)
     if (performance.now() - lastYield > 16) {
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldToHost(); // not throttled in a background tab
       lastYield = performance.now();
     }
   }
@@ -423,6 +443,10 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
     // relative pose of the pair used for THIS run ("" = unmoved). Results
     // (center/box/region) are in A's data space under this transform.
     transform: mat4Signature(transform),
+    // self run (S3): its rules signature, compared by the panel's
+    // skip-unchanged rule ("" = model against model)
+    self: !!self,
+    selfRules: self ? selfRulesSig() : "",
     clashes: final,
     stats: {
       aCount: itemsA.length,
@@ -443,6 +467,7 @@ export async function runPairClash(itemsA, itemsB, opts = {}) {
       poolJobs: narrowTiming?.poolJobs ?? 0,
       tested,
       skippedByClass,
+      skippedBySelf,
       turnedRejected,
       candidates: unique.length,
       phantoms,

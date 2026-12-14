@@ -1,5 +1,5 @@
 /* ==========================================================================
- * liteAECO COORDINATION PACK  ->  save as js/liteaeco-ltc.js   (LTC_BUILD 1)
+ * liteAECO COORDINATION PACK  ->  save as js/liteaeco-ltc.js   (LTC_BUILD 2)
  * --------------------------------------------------------------------------
  * A coordination pack (.ltc) is a view-only copy of one coordination for
  * people outside the project: the converted models (frags), the clash setup,
@@ -28,6 +28,11 @@
  * Also here (shared by hub and viewer, no core change needed):
  *   model.pose log events -> poses per model path (reducePoses). The core
  *   reducer ignores unknown event types, so they are reduced here.
+ *   clash.zone / clash.zone.delete log events -> clash zones (reduceZones;
+ *   admins write them in the viewer, js/webifc/cls-zones.js).
+ *   insights.setup / insights.setup.delete log events -> Model Insights
+ *   Custom view setups (reduceInsightSetups; members with write access
+ *   save them in the viewer, js/webifc/ins-custom-store.js).
  *
  * API (window.liteAECO.ltc, also module.exports for the node harness):
  *   MIME, EXT, PACK_VERSION, SIGNATURE, LTC_BUILD
@@ -40,10 +45,12 @@
  *                                        has(n), blob(n), text(n), json(n), verify(n)}>
  *   validateManifest(obj)            -> {ok, errors[]}
  *   normPose(p) / reducePoses(events) / entryName(i, ext) / safeText(s, n)
+ *   normZone(z, id) / reduceZones(events) -> [zone] (log order)
+ *   normInsightSetup(s, id) / reduceInsightSetups(events) -> [setup] (log order)
  * ========================================================================= */
 (function (root) {
     "use strict";
-    var LTC_BUILD = 1;
+    var LTC_BUILD = 3;  // 3: insights setups (normInsightSetup, reduceInsightSetups); 2: clash zones (normZone, reduceZones); 1: packs + poses
     var MIME = "application/vnd.liteaeco.coordination+zip";
     var EXT = ".ltc";
     var SIGNATURE = "coordination-pack";
@@ -439,10 +446,109 @@
         return out;
     }
 
+    /* ---------------------------------------------------------------- zones */
+    /* Clash zone: { id, name, color, center {x,y,z}, halfSizes {x,y,z}, rot,
+     * rev }, IFC axes, metres, project offset added. Shape safety only (like
+     * the core's clash rules): finite numbers in range, short strings. The
+     * viewer adds its defaults (js/webifc/cls-zones.js cleanZone).
+     * null = unusable. */
+    function normZone(z, id) {
+        if (!z || typeof z !== "object") return null;
+        var num = function (v) { var n = typeof v === "number" ? v : Number(String(v == null ? "" : v).replace(",", ".")); return isFinite(n) ? n : NaN; };
+        var xyz = function (p, ok) {
+            p = p || {};
+            var o = { x: num(p.x), y: num(p.y), z: num(p.z) };
+            return ok(o.x) && ok(o.y) && ok(o.z) ? o : null;
+        };
+        var center = xyz(z.center, function (v) { return !isNaN(v) && Math.abs(v) <= 1e7; });
+        var half = xyz(z.halfSizes, function (v) { return !isNaN(v) && v >= 1e-4 && v <= 1e5; });
+        var rot = num(z.rot || 0);
+        if (!id || !center || !half || isNaN(rot)) return null;
+        var rev = Math.trunc(num(z.rev || 0));
+        return {
+            id: String(id).slice(0, 60), name: safeText(z.name, 120),
+            color: /^#[0-9a-fA-F]{6}$/.test(String(z.color || "")) ? String(z.color).toLowerCase() : "",
+            center: center, halfSizes: half, rot: rot, rev: rev > 0 ? rev : 0
+        };
+    }
+    /* clash.zone {zone} / clash.zone.delete per zone id (project-wide, last
+     * save wins). A delete is final: a later save of the same id (an offline
+     * edit published after the delete) does not bring the zone back. The
+     * log entry's author and time become zone.by / zone.at.
+     * -> [zone] in order of first save; at most 100. */
+    function reduceZones(events) {
+        var byId = Object.create(null), order = [], gone = Object.create(null);
+        (events || []).forEach(function (ev) {
+            if (!ev || typeof ev.target !== "string" || !ev.target || ev.target.length > 60) return;
+            var id = ev.target;
+            if (ev.type === "clash.zone.delete") { gone[id] = true; delete byId[id]; return; }
+            if (ev.type !== "clash.zone" || gone[id]) return;
+            var z = normZone((ev.payload || {}).zone, id);
+            if (!z) return;
+            if (ev.author) z.by = safeText(ev.author, 120);
+            if (ev.ts) z.at = safeText(ev.ts, 40);
+            if (!(id in byId) && order.indexOf(id) === -1) order.push(id);
+            byId[id] = z;
+        });
+        var out = [];
+        order.forEach(function (id) { if (byId[id] && out.length < 100) out.push(byId[id]); });
+        return out;
+    }
+
+    /* ----------------------------------------------------- insights setups */
+    /* Model Insights Custom view setup (P20, D51): { id, name, models [],
+     * classes [], groupBy, thenBy, values [] }. Shape safety only; the
+     * viewer applies its limits (js/webifc/ins-custom.js cleanSetup).
+     * null = unusable (no class or no group field). */
+    function normInsightSetup(s, id) {
+        if (!s || typeof s !== "object" || !id) return null;
+        var strs = function (list, max, len, re) {
+            var out = [];
+            (Array.isArray(list) ? list : []).forEach(function (x) {
+                if (typeof x !== "string" || !x || x.length > len || (re && !re.test(x)) || out.indexOf(x) !== -1) return;
+                if (out.length < max) out.push(x);
+            });
+            return out;
+        };
+        var field = function (x) { return typeof x === "string" && x && x.length <= 600 ? x : null; };
+        var classes = strs(s.classes, 20, 80, /^[A-Za-z0-9_]+$/).map(function (c) { return c.toUpperCase(); });
+        var groupBy = field(s.groupBy);
+        if (!classes.length || !groupBy) return null;
+        return {
+            id: String(id).slice(0, 60), name: safeText(s.name, 120),
+            models: strs(s.models, 50, 260), classes: classes,
+            groupBy: groupBy, thenBy: field(s.thenBy), values: strs(s.values, 20, 600)
+        };
+    }
+    /* insights.setup {setup} / insights.setup.delete per setup id (project-
+     * wide, last save wins, a delete is final), like reduceZones. The log
+     * entry's author and time become setup.by / setup.at.
+     * -> [setup] in order of first save; at most 200. */
+    function reduceInsightSetups(events) {
+        var byId = Object.create(null), order = [], gone = Object.create(null);
+        (events || []).forEach(function (ev) {
+            if (!ev || typeof ev.target !== "string" || !ev.target || ev.target.length > 60) return;
+            var id = ev.target;
+            if (ev.type === "insights.setup.delete") { gone[id] = true; delete byId[id]; return; }
+            if (ev.type !== "insights.setup" || gone[id]) return;
+            var s = normInsightSetup((ev.payload || {}).setup, id);
+            if (!s) return;
+            if (ev.author) s.by = safeText(ev.author, 120);
+            if (ev.ts) s.at = safeText(ev.ts, 40);
+            if (!(id in byId) && order.indexOf(id) === -1) order.push(id);
+            byId[id] = s;
+        });
+        var out = [];
+        order.forEach(function (id) { if (byId[id] && out.length < 200) out.push(byId[id]); });
+        return out;
+    }
+
     var api = {
         LTC_BUILD: LTC_BUILD, MIME: MIME, EXT: EXT, SIGNATURE: SIGNATURE, PACK_VERSION: PACK_VERSION, LIMITS: LIMITS,
         isPackName: isPackName, sniff: sniff, crc32: crc32, build: build, read: read,
         validateManifest: validateManifest, normPose: normPose, poseIsZero: poseIsZero, reducePoses: reducePoses,
+        normZone: normZone, reduceZones: reduceZones,
+        normInsightSetup: normInsightSetup, reduceInsightSetups: reduceInsightSetups,
         entryName: entryName, safeText: safeText, hex8: hex8,
         _testZip64At: function (n) { Z64 = n > 0 ? n : U32; }
     };

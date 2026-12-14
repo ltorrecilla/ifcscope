@@ -16,6 +16,7 @@
 //   parseArgs(str)                 -> string[]   top-level args, depth-aware
 //   decodeIfcString(str)           -> string     \X2\..\X0\ + \X\xx decoding
 //   encodeIfcString(str)           -> string     inverse, for re-export
+//   refId / refList / unquote      -> STEP reference and string values
 //   extractPropertyValue(valStr)   -> string     unwrap TYPE('value')
 //   getPropertiesFromPset(pset, name, entities) -> { "PSET:::PROP": value }
 //   parseIfc(text)                 -> Model       the orchestrator
@@ -126,6 +127,12 @@ export function decodeIfcString(str) {
   );
   return str;
 }
+
+// STEP value helpers (moved here from qcp-relations.js, which re-exports
+// them): "#12" -> 12 | null, "(#1,#2)" -> [1, 2], "'text'" -> decoded text
+export const refId = value => /^#\d+$/.test(value || "") ? Number(value.slice(1)) : null;
+export const refList = value => [...String(value || "").matchAll(/#(\d+)/g)].map(m => Number(m[1]));
+export const unquote = value => value?.startsWith("'") ? decodeIfcString(value.slice(1,-1).replace(/''/g,"'")) : "";
 
 export function encodeIfcString(str) {
   if (!str || typeof str !== "string") return str;

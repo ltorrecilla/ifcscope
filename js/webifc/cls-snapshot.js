@@ -23,6 +23,15 @@
 //   3. ROUNDING: coordinates to mm, depth to
 //      0.1 mm, volume to 6 decimals
 //
+// Relation (engine v17) and the detection
+// method ride as small codes in optional
+// trailing columns, so snapshot format v1
+// stays readable both ways.
+//
+// Set fields ride as they are; `scope` (zones
+// plan S4, "" = whole model) is optional, older
+// readers ignore it.
+//
 // Dropped on purpose:
 //   localId  - re-resolved from the GUID on
 //              load (resolveManyLocalIds trusts
@@ -31,6 +40,7 @@
 // ==========================================
 
 import { sortedPairKey } from "./cls-engine.js";
+import { cleanLastRun } from "./cls-last-run.js";
 
 export const CLS_SNAPSHOT_VERSION = 1;
 
@@ -45,8 +55,41 @@ const C = {
   CX: 12, CY: 13, CZ: 14,
   BX0: 15, BY0: 16, BZ0: 17, BX1: 18, BY1: 19, BZ1: 20,
   NUM: 21, STATUS: 22, COMMENT: 23,
+  RELATION: 24, // optional trailing column (engine v17), see REL_CODES
+  RULE: 25,     // optional: id of the expected-clash rule that set "Expected" (dictionary)
+  METHOD: 26,   // optional: detection method code, see METHOD_CODES (2026-11-21)
 };
+// minimum row length: rows written before RELATION existed stay readable,
+// and older readers ignore the extra trailing column
 const ROW_LEN = 24;
+const ROW_LEN_REL = 27; // rows written now: RELATION, RULE and METHOD included
+
+// clash relation <-> compact code; 0 = unknown (box-only or old run)
+const REL_CODES = [
+  null,
+  { relation: "crossing" },
+  { relation: "embedded", inner: "a" },
+  { relation: "embedded", inner: "b" },
+  { relation: "duplicate" },
+];
+function relationCode(c) {
+  if (c.relation === "crossing") return 1;
+  if (c.relation === "embedded") return c.inner === "a" ? 2 : c.inner === "b" ? 3 : 0;
+  if (c.relation === "duplicate") return 4;
+  return 0;
+}
+
+// detection method <-> code; 0 = not stored (snapshot written before
+// the column existed). "tri" = triangle-verified, "box" = box only.
+const METHOD_CODES = [null, "tri", "box"];
+const methodCode = (c) => (c.method === "tri" ? 1 : c.method === "box" ? 2 : 0);
+// older rows: a stored relation only comes from a triangle verdict
+// (box-only results never carry one), so it implies "tri"
+function methodOf(row, rel) {
+  const m = row.length > C.METHOD ? METHOD_CODES[row[C.METHOD]] : null;
+  if (m) return m;
+  return rel ? "tri" : undefined;
+}
 
 const r3 = (v) => (Number.isFinite(v) ? Math.round(v * 1e3) / 1e3 : 0);        // mm
 const r4 = (v) => (Number.isFinite(v) ? Math.round(v * 1e4) / 1e4 : 0);        // 0.1 mm
@@ -85,7 +128,7 @@ const take = (dict, i) => (i == null || i < 0 ? "" : (dict[i] ?? ""));
 
 /**
  * sets: the store's serialized sets ({...set, clashes: [...]}) .
- * meta: { federationId, federationName, fingerprints, by, projectOffsetNote }
+ * meta: { federationId, federationName, fingerprints, by, projectOffsetNote, lastRun }
  */
 export function encodeSnapshot(sets, meta = {}) {
   const dict = new Dict();
@@ -98,12 +141,15 @@ export function encodeSnapshot(sets, meta = {}) {
     by: meta.by || "",
     savedAt: new Date().toISOString(),
     clashSeq: meta.clashSeq || 0,
+    // optional whole-run record ("Last run" line); readers that predate
+    // it ignore the field, so the format version stays 1
+    ...(cleanLastRun(meta.lastRun) ? { lastRun: cleanLastRun(meta.lastRun) } : {}),
     sets: [],
   };
   for (const s of sets || []) {
     const rows = [];
     for (const c of s.clashes || []) {
-      const row = new Array(ROW_LEN).fill(0);
+      const row = new Array(ROW_LEN_REL).fill(0);
       row[C.GUID_A] = c.a?.guid || "";
       row[C.GUID_B] = c.b?.guid || "";
       row[C.CLS_A] = dict.put(c.a?.cls);
@@ -125,6 +171,9 @@ export function encodeSnapshot(sets, meta = {}) {
       row[C.NUM] = c.num || 0;
       row[C.STATUS] = dict.put(c.status);
       row[C.COMMENT] = dict.put(c.comment);
+      row[C.RELATION] = relationCode(c);
+      row[C.RULE] = dict.put(c.rule);
+      row[C.METHOD] = methodCode(c);
       rows.push(row);
     }
     out.sets.push({
@@ -132,6 +181,13 @@ export function encodeSnapshot(sets, meta = {}) {
       modelA: s.modelA, modelB: s.modelB,
       tolerance: s.tolerance, engine: s.engine, skipPairs: s.skipPairs || "",
       transform: s.transform || "", excluded: s.excluded || [],
+      // name / type terms of the run (cls-names.js); missing = none
+      excludedNames: Array.isArray(s.excludedNames) ? s.excludedNames : [],
+      // self rules signature of a self pair (cls-self.js); missing = ""
+      selfRules: typeof s.selfRules === "string" ? s.selfRules : "",
+      // zone run signature (cls-zones.js zoneScopeSig, "" = whole model):
+      // without it a whole run would skip a pair checked in zones only
+      scope: typeof s.scope === "string" ? s.scope : "",
       ranAt: s.ranAt || 0, stats: s.stats || null,
       rows,
     });
@@ -154,7 +210,13 @@ export function decodeSnapshot(obj) {
       if (!Array.isArray(row) || row.length < ROW_LEN) continue;
       const ga = row[C.GUID_A], gb = row[C.GUID_B];
       if (!ga || !gb) continue;                          // identity is mandatory
+      const rel = REL_CODES[row[C.RELATION]] || null;
+      const rule = row.length > C.RULE ? take(dict, row[C.RULE]) : "";
+      const method = methodOf(row, rel);
       clashes.push({
+        ...(rel || {}),
+        ...(method ? { method } : {}),
+        ...(rule ? { rule } : {}),
         key: sortedPairKey(ga, gb),
         a: { guid: ga, cls: take(dict, row[C.CLS_A]), name: take(dict, row[C.NAME_A]), type: take(dict, row[C.TYPE_A]), storey: take(dict, row[C.STOREY_A]) },
         b: { guid: gb, cls: take(dict, row[C.CLS_B]), name: take(dict, row[C.NAME_B]), type: take(dict, row[C.TYPE_B]), storey: take(dict, row[C.STOREY_B]) },
@@ -171,6 +233,13 @@ export function decodeSnapshot(obj) {
       modelA: s.modelA, modelB: s.modelB,
       tolerance: s.tolerance, engine: s.engine, skipPairs: s.skipPairs || "",
       transform: s.transform || "", excluded: s.excluded || [],
+      // name / type terms of the run (cls-names.js); missing = none
+      excludedNames: Array.isArray(s.excludedNames) ? s.excludedNames : [],
+      // self rules signature of a self pair (cls-self.js); missing = ""
+      selfRules: typeof s.selfRules === "string" ? s.selfRules : "",
+      // zone run signature (cls-zones.js zoneScopeSig, "" = whole model):
+      // without it a whole run would skip a pair checked in zones only
+      scope: typeof s.scope === "string" ? s.scope : "",
       ranAt: s.ranAt || 0, stats: s.stats || null,
       clashes,
     });
@@ -182,6 +251,7 @@ export function decodeSnapshot(obj) {
       federationId: obj.federationId || "", federationName: obj.federationName || "",
       fingerprints: obj.fingerprints || [], signature: obj.signature || "",
       by: obj.by || "", savedAt: obj.savedAt || "", clashSeq: obj.clashSeq || 0,
+      lastRun: cleanLastRun(obj.lastRun),
     },
   };
 }

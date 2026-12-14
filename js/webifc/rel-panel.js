@@ -1,18 +1,28 @@
 // ============================================================
-// rel-panel.js — Model Relationships: section UI (R3)
+// rel-panel.js - Model Relationships: section UI and run orchestration
+// ------------------------------------------------------------
+// Five use-case cards (collapsible, open state kept in localStorage):
+//   S2 Inherit attributes, S1 Opening usage, S3 MEP Wall/Opening check
+//   (these three read the stored clash sets), S4 Inherit from rooms and
+//   S5 Inject into rooms (own geometry run, rel-rooms.js).
+// Each card: model role pickers (with discipline switches), class and
+// attribute pickers, prerequisite / staleness lines, a Run button.
 //
-// Phase A skeleton: three scenario cards with role selectors and
-// prerequisite checks against the stored clash sets. Run buttons land in
-// Phase B (S1), C (S3) and D (S2); results write into the External Data
-// overlay under discipline "COO".
+// Owns: the UI, discipline preselection of empty roles, and each run:
+// evaluate (rel-engine.js / rel-rooms.js) -> read attributes through the
+// External Data sources -> replace the use case's results in External
+// Data (ExtPanel.replaceSystemGroup, discipline COO, read-only, no undo)
+// -> record the run (rel-store.js) -> in a coordination, write the use
+// case's own file (saveRelationshipsFile, rel-file.js).
+// Reads: window.__cooModels (loaded models, discipline tags),
+// window.__extOverlay.panel (sources and writer), window.__cdeCtx
+// (coordination files). Listens to rel-changed, cls-changed,
+// coo-models-changed and languageLoaded; every change re-renders the
+// cards. Lazy-loaded by coo-boot.js.
 //
-// Build 3: stable full re-renders. Every change rebuilds the cards, and
-// the lists fill in asynchronously afterwards; that used to shrink the
-// page for a moment (the page scroll clamped up = the "jump") and reset
-// every list to its first row. Now: the cards keep their height until the
-// lists are filled, list scroll positions are remembered from the user's
-// own scrolling and restored after filling, focus returns to the clicked
-// checkbox, and back-to-back changes render once.
+// Render stability: the cards keep their height until the async lists
+// are filled, list scroll positions and focus are restored, the page
+// scroll is pinned, and back-to-back changes render once.
 // ============================================================
 
 import { initClsStore, isClashableClass } from "./cls-store.js";
@@ -20,6 +30,8 @@ import { isModelIdAlias } from "./ext-match.js";
 import { initRelStore } from "./rel-store.js";
 import { buildRelationshipsWorkbook, useCaseOf } from "./rel-file.js";
 import { runRoomsScenario } from "./rel-rooms.js";
+// switch look shared with Model Coordination's Advanced options (.cre-switch)
+import { ensureEditorStyle } from "./cls-rules-editor.js";
 import {
   collectClashElements, runPairClash, pairTransform, applyMat4Point, CLS_EXCLUDED_CLASSES,
 } from "./cls-engine.js";
@@ -53,7 +65,7 @@ export async function saveRelationshipsFile(scenario, win = window) {
     }
     const built = buildRelationshipsWorkbook(store.state, X, {
       federation: (ctx.ltf && (ctx.ltf.name || ctx.ltf.id)) || "", author: ctx.author || "",
-    }, { groups: [uc.group] });
+    }, { groups: [uc.group], allowEmpty: true }); // a run without results still replaces the file
     if (!built) return "";
     const buf = X.write(built.wb, { bookType: "xlsx", type: "array", compression: true });
     await ctx.writeFile(rel, buf);
@@ -72,9 +84,9 @@ export async function saveRelationshipsFile(scenario, win = window) {
   }
 }
 
-export const REL_PANEL_BUILD = 5; // 5: roles read through the LOADED models (stale names of another federation ignored, defaults re-seed); 4: page scroll pinned too (scroll anchoring off); 3: no page jump / list reset on checkbox clicks (height lock, scroll + focus memory, coalesced renders)
+export const REL_PANEL_BUILD = 10; // 10: S2 counts each missing parent element once (B3); 9: every run replaces its use case results (B1), empty runs clear them and rewrite the file; 8: row labels aligned to the first line of their control; 7: discipline switches above every model list (tick / clear all models of a tag); 6: MEP roles preselected (ELE/HVAC/SAN/MEP), S3 walls fall back to STR, dark checkboxes; 5: roles read through the LOADED models (stale names of another federation ignored, defaults re-seed); 4: page scroll pinned too (scroll anchoring off); 3: no page jump / list reset on checkbox clicks (height lock, scroll + focus memory, coalesced renders)
 
-// UI text: page dictionary (lang/<code>/ifc-viewer-audit.js), English
+// UI text: page dictionary (lang/<code>/ifcscope.js), English
 // fallback; {name} placeholders filled from vars
 function t(key, fallback, vars) {
   const d = (typeof window !== "undefined" && window.BASE_PAGE) || {};
@@ -97,8 +109,37 @@ function esc(s) {
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+// Scoped stylesheet for the discipline switches above the model lists.
+// The viewer's Tailwind build does not generate new utility classes, so the
+// panel brings its own (light: slate palette, dark: theme.css values).
+const REL_STYLE_ID = "rel-style";
+const REL_CSS = `
+.rel-row{align-items:start}
+.rel-row-label{line-height:24px}
+.rel-disc{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.rel-disc-item{display:inline-flex;align-items:center;gap:6px;padding:3px 9px 3px 6px;border:1px solid #e2e8f0;border-radius:999px;background:#fff;font-size:11px;font-weight:600;color:#334155;cursor:pointer;user-select:none;transition:border-color .15s,background .15s}
+.rel-disc-item:hover{border-color:#94a3b8}
+.rel-disc-item.rel-on{background:#f8fafc;border-color:#0f172a}
+.rel-disc-item .cre-switch{margin:0}
+.rel-disc-count{font-weight:400;font-size:10px;color:#94a3b8}
+html.dark .rel-disc-item{background:#262626;border-color:#404040;color:#e5e5e5}
+html.dark .rel-disc-item:hover{border-color:#737373}
+html.dark .rel-disc-item.rel-on{background:#1f1f1f;border-color:#60a5fa}
+html.dark .rel-disc-count{color:#a3a3a3}
+`;
+/** Inject the panel stylesheet (and the shared switch styles) once per page. */
+function ensureRelStyle() {
+  ensureEditorStyle();
+  if (typeof document === "undefined" || document.getElementById(REL_STYLE_ID)) return;
+  const s = document.createElement("style");
+  s.id = REL_STYLE_ID;
+  s.textContent = REL_CSS;
+  document.head.appendChild(s);
+}
+
 export function initRelPanel(host) {
   if (host.__relPanelRender) return;
+  ensureRelStyle();
   const relStore = initRelStore();
   // Roles are read through the models loaded NOW: a stored name of a model
   // that is not here (another federation, a dropped model) never feeds the
@@ -247,16 +288,42 @@ export function initRelPanel(host) {
       ).join("")}
     </select>`;
   }
+  // Discipline switches above one model list: one per discipline tag of the
+  // loaded models, ON when every model of that tag is ticked, with a
+  // ticked/total count. Turning one on ticks all models of the tag, off
+  // clears them (change handler: data-rel-disc="<list attr>|<tag>").
+  // Untagged models have no switch. "" when no model carries a tag.
+  function disciplineBar(attr, opts, sel) {
+    const byTag = new Map(); // tag -> [fileName]
+    for (const m of opts) {
+      if (!m.tag) continue;
+      if (!byTag.has(m.tag)) byTag.set(m.tag, []);
+      byTag.get(m.tag).push(m.fileName);
+    }
+    if (!byTag.size) return "";
+    return `<div class="rel-disc">` + [...byTag.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([tag, files]) => {
+        const ticked = files.filter((f) => sel.includes(f)).length;
+        const all = ticked === files.length;
+        const tip = t("relDiscToggleTip", "Select or clear every {tag} model ({n})", { tag, n: files.length });
+        return `<label class="rel-disc-item${all ? " rel-on" : ""}" title="${esc(tip)}">
+          <input type="checkbox" role="switch" class="cre-switch" data-rel-disc="${esc(attr + "|" + tag)}" ${all ? "checked" : ""} aria-label="${esc(tip)}">
+          <span>${esc(tag)}</span><span class="rel-disc-count">${ticked}/${files.length}</span></label>`;
+      })
+      .join("") + "</div>";
+  }
   // multi-model role picker: EVERY role accepts several models (projects
-  // with several buildings per discipline)
+  // with several buildings per discipline), discipline switches on top
   function modelChecks(attr, selected) {
     const opts = modelChoices();
     if (!opts.length) return `<p class="text-[11px] text-slate-400 italic">${esc(t("relNoModels", "No models loaded."))}</p>`;
     const sel = selected || [];
-    return `<div data-keep-scroll="${attr}" class="max-h-28 overflow-y-auto border border-slate-100 rounded p-1">` + opts
+    return disciplineBar(attr, opts, sel) +
+      `<div data-keep-scroll="${attr}" class="max-h-28 overflow-y-auto border border-slate-100 rounded p-1">` + opts
       .map(
         (m, i) => `<label class="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
-        <input type="checkbox" ${attr}="${i}" ${sel.includes(m.fileName) ? "checked" : ""} class="accent-blue-600 shrink-0">
+        <input type="checkbox" ${attr}="${i}" ${sel.includes(m.fileName) ? "checked" : ""} class="accent-black shrink-0">
         <span class="truncate text-[11px]">${esc(m.label)}</span></label>`,
       )
       .join("") + "</div>";
@@ -380,8 +447,11 @@ export function initRelPanel(host) {
       if (el.className !== cls2) el.className = cls2;
     }
   }
-  const row = (label, control) => `<div class="grid grid-cols-[110px_minmax(0,1fr)] items-center gap-2">
-    <span class="text-[10px] uppercase font-semibold text-slate-400">${esc(label)}</span>
+  // label + control row. Labels sit on the control's FIRST line (rel-row):
+  // a tall control (discipline pills + model list) must read as one group
+  // under its title, not centred beside it.
+  const row = (label, control) => `<div class="rel-row grid grid-cols-[110px_minmax(0,1fr)] gap-2">
+    <span class="rel-row-label text-[10px] uppercase font-semibold text-slate-400">${esc(label)}</span>
     <div>${control}</div></div>`;
 
   function render() {
@@ -552,7 +622,7 @@ export function initRelPanel(host) {
     const picked = new Set(roles.childClasses || []);
     el.innerHTML = [...union.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([c, n]) =>
       `<label class="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
-        <input type="checkbox" data-${sc}-cls="${esc(c)}" ${picked.has(c) ? "checked" : ""} class="accent-blue-600 shrink-0">
+        <input type="checkbox" data-${sc}-cls="${esc(c)}" ${picked.has(c) ? "checked" : ""} class="accent-black shrink-0">
         <span class="flex-1 min-w-0 truncate text-[11px]">${esc(c)}</span>
         <span class="text-[9px] text-slate-400 shrink-0">${n}</span></label>`).join("");
     restoreScroll();
@@ -586,7 +656,7 @@ export function initRelPanel(host) {
     const picked = new Set(r5.props || []);
     el.__cand = cand;
     el.innerHTML = cand.map((c, i) => `<label class="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
-        <input type="checkbox" data-s5-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-blue-600 shrink-0">
+        <input type="checkbox" data-s5-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-black shrink-0">
         <span class="flex-1 min-w-0 truncate text-[11px]" title="${esc(c.path)}">${esc(c.label)}</span>
         <span class="text-[9px] text-slate-400 shrink-0">${Math.round(c.fillRatio * 100)}%</span></label>`).join("");
     restoreScroll();
@@ -638,8 +708,9 @@ export function initRelPanel(host) {
 
       say(t("relWriting", "Writing to External Data…"));
       const writer = window.__extOverlay?.panel;
-      if (!writer?.writeSystemRows) { doneMsg = t("relNoPanel", "External Data panel is not available. Open it once, then re-run."); return; }
-      const written = writer.writeSystemRows({ ifcClass: "IFCSPACE", discipline: "COO", group: "S5 Inject into rooms", columns, rows });
+      if (!writer?.replaceSystemGroup) { doneMsg = t("relNoPanel", "External Data panel is not available. Open it once, then re-run."); return; }
+      // replaces every earlier S5 result (B1: re-runs must not leave old rows)
+      const written = writer.replaceSystemGroup("S5 Inject into rooms", [{ ifcClass: "IFCSPACE", discipline: "COO", columns, rows }]);
       rel.setResult("s5", { rows: written, fingerprints: {} });
       say(t("relSaving", "Saving to the project…"));
       const saved = await saveRelationshipsFile("s5");
@@ -682,7 +753,7 @@ export function initRelPanel(host) {
     const picked = new Set(r4.props || []);
     el.__cand = cand;
     el.innerHTML = cand.map((c, i) => `<label class="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
-        <input type="checkbox" data-s4-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-blue-600 shrink-0">
+        <input type="checkbox" data-s4-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-black shrink-0">
         <span class="flex-1 min-w-0 truncate text-[11px]" title="${esc(c.path)}">${esc(c.label)}</span>
         <span class="text-[9px] text-slate-400 shrink-0">${Math.round(c.fillRatio * 100)}%</span></label>`).join("");
     restoreScroll();
@@ -732,11 +803,10 @@ export function initRelPanel(host) {
 
       say(t("relWriting", "Writing to External Data…"));
       const writer = window.__extOverlay?.panel;
-      if (!writer?.writeSystemRows) { doneMsg = t("relNoPanel", "External Data panel is not available. Open it once, then re-run."); return; }
-      let written = 0;
-      for (const [c, rows] of byCls) {
-        written += writer.writeSystemRows({ ifcClass: c, discipline: "COO", group: "S4 Inherit from rooms", columns, rows });
-      }
+      if (!writer?.replaceSystemGroup) { doneMsg = t("relNoPanel", "External Data panel is not available. Open it once, then re-run."); return; }
+      // replaces every earlier S4 result (B1: re-runs must not leave old rows)
+      const written = writer.replaceSystemGroup("S4 Inherit from rooms",
+        [...byCls].map(([c, rows]) => ({ ifcClass: c, discipline: "COO", columns, rows })));
       rel.setResult("s4", { rows: written, fingerprints: {} });
       say(t("relSaving", "Saving to the project…"));
       const saved = await saveRelationshipsFile("s4");
@@ -809,7 +879,7 @@ export function initRelPanel(host) {
     attrsEl.innerHTML = cand
       .map(
         (c, i) => `<label class="flex items-center gap-2 px-1 py-0.5 rounded hover:bg-slate-50 cursor-pointer">
-        <input type="checkbox" data-s2-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-blue-600 shrink-0">
+        <input type="checkbox" data-s2-attr="${i}" ${picked.has(c.path) ? "checked" : ""} class="accent-black shrink-0">
         <span class="flex-1 min-w-0 truncate text-[11px]" title="${esc(c.path)}">${esc(c.label)}</span>
         <span class="text-[9px] text-slate-400 shrink-0">${Math.round(c.fillRatio * 100)}%</span></label>`,
       )
@@ -847,6 +917,16 @@ export function initRelPanel(host) {
       if (set.size) out.set(cls, set);
     }
     return out;
+  }
+
+  // A run that found nothing: every earlier result of the use case is
+  // removed from External Data, the run is recorded with 0 rows, and its
+  // project file is rewritten empty. Returns the save sentence of the
+  // status line ("" outside a coordination).
+  async function clearUseCase(scenario, group, writer, fingerprints) {
+    writer.replaceSystemGroup(group, []);
+    rel.setResult(scenario, { rows: 0, fingerprints });
+    return saveRelationshipsFile(scenario);
   }
 
   async function runS1(btn) {
@@ -905,20 +985,17 @@ export function initRelPanel(host) {
 
       say(t("relWriting", "Writing to External Data…"));
       const writer = window.__extOverlay?.panel;
-      if (!writer?.writeSystemRows) {
+      if (!writer?.replaceSystemGroup) {
         say(t("relNoPanel", "External Data panel is not available. Open it once, then re-run."));
         return;
       }
-      let written = 0;
-      for (const [c, rows] of rowsByCls) {
-        written += writer.writeSystemRows({
-          ifcClass: c,
-          discipline: "COO",
-          group: "S1 Opening usage",
-          columns: ["UsedBy", "HitCount", "ClashRefs"],
-          rows,
-        });
-      }
+      // replaces every earlier S1 result (B1: re-runs must not leave old rows)
+      const written = writer.replaceSystemGroup("S1 Opening usage", [...rowsByCls].map(([c, rows]) => ({
+        ifcClass: c,
+        discipline: "COO",
+        columns: ["UsedBy", "HitCount", "ClashRefs"],
+        rows,
+      })));
       rel.setResult("s1", {
         rows: written,
         fingerprints: setFingerprints(sets, pairKeys),
@@ -954,16 +1031,20 @@ export function initRelPanel(host) {
       const minDepth = rel.getSettings().minDepth || 0;
       const guidIndex = buildGuidIndex(sets, { minDepth });
       const { rows, pairKeys } = evaluateScenario3({ roles: r3, guidIndex });
-      if (!rows.length) {
-        say(t("relS3None", "No pipe touches a wall or an opening in the stored clash runs."));
-        return;
-      }
-      say(t("relWriting", "Writing to External Data…"));
       const writer = window.__extOverlay?.panel;
-      if (!writer?.writeSystemRows) {
+      if (!writer?.replaceSystemGroup) {
         say(t("relNoPanel", "External Data panel is not available. Open it once, then re-run."));
         return;
       }
+      if (!rows.length) {
+        // an empty result is a result: earlier S3 rows are cleared (B1)
+        const saved = await clearUseCase("s3", "S3 Pipe check", writer, setFingerprints(sets, pairKeys));
+        render(); // refresh result line; render wipes the live status element
+        const el2 = $("[data-s3-status]");
+        if (el2) el2.textContent = t("relS3None", "No pipe touches a wall or an opening in the stored clash runs.") + saved;
+        return;
+      }
+      say(t("relWriting", "Writing to External Data…"));
       // per-class lists (pipes can span IFCPIPESEGMENT / IFCDUCTSEGMENT / ...)
       const rowsByCls = new Map();
       for (const r of rows) {
@@ -971,16 +1052,13 @@ export function initRelPanel(host) {
         if (!rowsByCls.has(k)) rowsByCls.set(k, []);
         rowsByCls.get(k).push(r);
       }
-      let written = 0;
-      for (const [c, list] of rowsByCls) {
-        written += writer.writeSystemRows({
-          ifcClass: c,
-          discipline: "COO",
-          group: "S3 Pipe check",
-          columns: ["WallHits", "OpeningHits", "Check", "ClashRefs"],
-          rows: list,
-        });
-      }
+      // replaces every earlier S3 result (B1: re-runs must not leave old rows)
+      const written = writer.replaceSystemGroup("S3 Pipe check", [...rowsByCls].map(([c, list]) => ({
+        ifcClass: c,
+        discipline: "COO",
+        columns: ["WallHits", "OpeningHits", "Check", "ClashRefs"],
+        rows: list,
+      })));
       rel.setResult("s3", {
         rows: written,
         fingerprints: setFingerprints(sets, pairKeys),
@@ -1025,7 +1103,13 @@ export function initRelPanel(host) {
       const guidIndex = buildGuidIndex(sets, { minDepth });
       const { assoc, pairKeys } = evaluateScenario2Assoc({ roles: r2, guidIndex });
       if (!assoc.length) {
-        say(t("relS2None", "No {child} touches a {parent} in the stored clash runs.", { child: r2.childClass, parent: r2.parentClass }));
+        // an empty result is a result: earlier S2 rows are cleared (B1)
+        const writer = window.__extOverlay?.panel;
+        if (!writer?.replaceSystemGroup) { say(t("relNoPanel", "External Data panel is not available. Open it once, then re-run.")); return; }
+        const saved = await clearUseCase("s2", "Inherit attributes", writer, setFingerprints(sets, pairKeys));
+        render(); // refresh result line; render wipes the live status element
+        const el2 = $("[data-s2-status]");
+        if (el2) el2.textContent = t("relS2None", "No {child} touches a {parent} in the stored clash runs.", { child: r2.childClass, parent: r2.parentClass }) + saved;
         return;
       }
 
@@ -1069,7 +1153,10 @@ export function initRelPanel(host) {
       const propCols = r2.props.map(shortName);
       const rowsByCls = new Map();
       let conflicts = 0;
-      let unresolved = 0;
+      // parent elements (model + GlobalId) found in the clash runs but not in
+      // the loaded parent model: each counted ONCE, whatever the number of
+      // attributes or of children sharing it (B3)
+      const unresolvedParents = new Set();
       for (const a of assoc) {
         const values = { Parent: a.parents.map((p) => p.guid).join("; ") };
         let conflict = false;
@@ -1079,7 +1166,7 @@ export function initRelPanel(host) {
           for (const p of a.parents) {
             const rd = readers.get(p.model);
             const lid = rd?.guidToLocal.get(p.guid);
-            if (lid == null) { unresolved++; continue; }
+            if (lid == null) { unresolvedParents.add(p.model + "\u0000" + p.guid); continue; }
             const v = rd.propByLocal.get(lid)?.[path];
             if (v !== null && v !== undefined && v !== "") distinct.add(String(v));
           }
@@ -1096,22 +1183,19 @@ export function initRelPanel(host) {
 
       say(t("relWriting", "Writing to External Data…"));
       const writer = window.__extOverlay?.panel;
-      if (!writer?.writeSystemRows) { say(t("relNoPanel", "External Data panel is not available. Open it once, then re-run.")); return; }
-      let written = 0;
-      for (const [c, rows] of rowsByCls) {
-        written += writer.writeSystemRows({
-          ifcClass: c,
-          discipline: "COO",
-          group: "Inherit attributes",
-          columns: ["Parent", ...propCols, "ValueConflict", "ClashRefs"],
-          rows,
-        });
-      }
+      if (!writer?.replaceSystemGroup) { say(t("relNoPanel", "External Data panel is not available. Open it once, then re-run.")); return; }
+      // replaces every earlier S2 result (B1: re-runs must not leave old rows)
+      const written = writer.replaceSystemGroup("Inherit attributes", [...rowsByCls].map(([c, rows]) => ({
+        ifcClass: c,
+        discipline: "COO",
+        columns: ["Parent", ...propCols, "ValueConflict", "ClashRefs"],
+        rows,
+      })));
       rel.setResult("s2", { rows: written, fingerprints: setFingerprints(sets, pairKeys) });
       say(t("relSaving", "Saving to the project…"));
       const saved = await saveRelationshipsFile("s2");
       const doneMsg = t("relS2Done", "Done: {n} {cls} element(s) written, {c} value conflict(s)", { n: written, cls: r2.childClass, c: conflicts }) +
-        (unresolved ? t("relS2Unresolved", ", {n} parent reference(s) not resolved", { n: unresolved }) : "") +
+        (unresolvedParents.size ? t("relS2Unresolved", ", {n} parent element(s) not found in the parent models", { n: unresolvedParents.size }) : "") +
         t("relS2DoneTail", ". Shown read-only in External Data, discipline COO.") + saved;
       render();
       const el2 = $("[data-s2-status]");
@@ -1166,6 +1250,22 @@ export function initRelPanel(host) {
       .observe(host, { subtree: true, childList: true, characterData: true });
   }
 
+  // model list attribute -> [scenario, role field, reset patch]. Model-set
+  // changes invalidate the dependent class/attribute picks (S2, S5).
+  // Used by the single model checkboxes and the discipline switches.
+  const ROLE_CHECKS = [
+    ["data-s1-host", "s1", "hosts", null],
+    ["data-s1-target", "s1", "targets", null],
+    ["data-s2-pmodel", "s2", "parentModels", { parentClass: "", props: [] }],
+    ["data-s2-cmodel", "s2", "childModels", { childClass: "" }],
+    ["data-s3-pipe", "s3", "pipes", null],
+    ["data-s3-wall", "s3", "walls", null],
+    ["data-s3-host", "s3", "hosts", null],
+    ["data-s4-rmodel", "s4", "roomModels", null],
+    ["data-s4-cmodel", "s4", "childModels", null],
+    ["data-s5-rmodel", "s5", "roomModels", null],
+    ["data-s5-cmodel", "s5", "childModels", { props: [] }],
+  ];
   host.addEventListener("change", (e) => {
     const t = e.target;
     // role writes fire rel-changed too: both land in ONE scheduled render
@@ -1214,22 +1314,22 @@ export function initRelPanel(host) {
       return set("s2", { props: [...cur] });
     }
 
-    // multi-model role checkboxes: one shared toggle helper. Model-set
-    // changes invalidate the dependent class/attribute picks for S2.
-    const roleChecks = [
-      ["data-s1-host", "s1", "hosts", null],
-      ["data-s1-target", "s1", "targets", null],
-      ["data-s2-pmodel", "s2", "parentModels", { parentClass: "", props: [] }],
-      ["data-s2-cmodel", "s2", "childModels", { childClass: "" }],
-      ["data-s3-pipe", "s3", "pipes", null],
-      ["data-s3-wall", "s3", "walls", null],
-      ["data-s3-host", "s3", "hosts", null],
-      ["data-s4-rmodel", "s4", "roomModels", null],
-      ["data-s4-cmodel", "s4", "childModels", null],
-      ["data-s5-rmodel", "s5", "roomModels", null],
-      ["data-s5-cmodel", "s5", "childModels", { props: [] }],
-    ];
-    for (const [attr, scenario, field, resetPatch] of roleChecks) {
+    // discipline switch: tick (ON) or clear (OFF) every model of that tag
+    // in its list; same role write and resets as the single checkboxes
+    const disc = t.closest("[data-rel-disc]");
+    if (disc) {
+      const [attr, tag] = disc.getAttribute("data-rel-disc").split("|");
+      const role = ROLE_CHECKS.find((r) => r[0] === attr);
+      if (!role) return;
+      const [, scenario, field, resetPatch] = role;
+      const files = modelChoices().filter((m) => m.tag === tag).map((m) => m.fileName);
+      const cur = new Set(rel.getRoles(scenario)[field] || []);
+      for (const f of files) disc.checked ? cur.add(f) : cur.delete(f);
+      return set(scenario, { [field]: [...cur], ...(resetPatch || {}) });
+    }
+
+    // multi-model role checkboxes: one shared toggle helper
+    for (const [attr, scenario, field, resetPatch] of ROLE_CHECKS) {
       const box = t.closest(`[${attr}]`);
       if (!box) continue;
       const name = modelChoices()[Number(box.getAttribute(attr))]?.fileName;
@@ -1240,25 +1340,56 @@ export function initRelPanel(host) {
     }
   });
 
+  // ---- discipline preselection ----
+  // An EMPTY model role is filled once per project record with the loaded
+  // models of its discipline tags. A role the user (or a saved record)
+  // already filled is never touched. Retried on every render until models
+  // arrive; nothing runs before the stored record is read.
+  const MEP_TAGS = ["ELE", "HVAC", "SAN", "MEP"];
   const _autoApplied = new Set();
+  // fallback picks (STR for S3 walls) that may still be upgraded to the
+  // preferred tag when its models load later: key -> file names written
+  const _fallbackFill = new Map();
+  let _defaultsKey = null; // project record the two memories above belong to
+  const sameList = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
   function applyDisciplineDefaults() {
-    const byTag = (tag) => modelChoices().filter((m) => m.tag === tag).map((m) => m.fileName);
-    const apply = (key, scenario, field, tag) => {
-      if (_autoApplied.has(key)) return false;
+    // the stored record would replace anything written before it is read;
+    // its rel-changed event triggers the render that applies the defaults
+    if (relStore.isLoaded && !relStore.isLoaded()) return false;
+    // another project's record: its empty roles get their own defaults
+    const recKey = relStore.currentKey ? relStore.currentKey() : null;
+    if (recKey !== _defaultsKey) { _defaultsKey = recKey; _autoApplied.clear(); _fallbackFill.clear(); }
+    const byTags = (tags) => modelChoices().filter((m) => tags.includes(m.tag)).map((m) => m.fileName);
+    // tags: preferred list; fallbackTags: used only while no preferred model is loaded
+    const apply = (key, scenario, field, tags, fallbackTags = null) => {
       const cur = rel.getRoles(scenario)[field] || [];
+      const preferred = byTags(tags);
+      // a fallback fill the user left as is gives way to the preferred models;
+      // compared on the STORED role (cur hides models no longer loaded)
+      const fb = _fallbackFill.get(key);
+      if (fb && preferred.length && sameList(relStore.getRoles(scenario)[field] || [], fb)) {
+        _fallbackFill.delete(key);
+        rel.setRoles(scenario, { [field]: preferred });
+        return true;
+      }
+      if (_autoApplied.has(key)) return false;
       if (cur.length) { _autoApplied.add(key); return false; }
-      const hits = byTag(tag);
+      const fallback = !preferred.length && fallbackTags ? byTags(fallbackTags) : [];
+      const hits = preferred.length ? preferred : fallback;
       if (!hits.length) return false; // retry when models arrive later
       _autoApplied.add(key);
+      if (!preferred.length) _fallbackFill.set(key, hits);
       rel.setRoles(scenario, { [field]: hits });
       return true;
     };
     let changed = false;
-    changed = apply("s1hosts", "s1", "hosts", "VOID") || changed;
-    changed = apply("s3hosts", "s3", "hosts", "VOID") || changed;
-    changed = apply("s3walls", "s3", "walls", "ARC") || changed;
-    changed = apply("s4rooms", "s4", "roomModels", "ARC") || changed;
-    changed = apply("s5rooms", "s5", "roomModels", "ARC") || changed;
+    changed = apply("s1hosts", "s1", "hosts", ["VOID"]) || changed;
+    changed = apply("s1targets", "s1", "targets", MEP_TAGS) || changed;
+    changed = apply("s3hosts", "s3", "hosts", ["VOID"]) || changed;
+    changed = apply("s3walls", "s3", "walls", ["ARC"], ["STR"]) || changed;
+    changed = apply("s3pipes", "s3", "pipes", MEP_TAGS) || changed;
+    changed = apply("s4rooms", "s4", "roomModels", ["ARC"]) || changed;
+    changed = apply("s5rooms", "s5", "roomModels", ["ARC"]) || changed;
     return changed;
   }
 

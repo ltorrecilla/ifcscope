@@ -105,7 +105,9 @@
     W.liteAECO = W.liteAECO || {};
     if (W.liteAECO.cde) return; // already installed
 
-    var CDE_BUILD = 25;  // 25: meetings get their issues folder (apps.meetings.issues,
+    var CDE_BUILD = 27;  // 27: project.geo keeps the writing app; geoOffset(state) applies the axes trust rule (offset in IFC axes)
+    // 26: project expected-clash rules (clashRules.*, .liteaeco/clash-rules.json, admin-signed)
+    // 25: meetings get their issues folder (apps.meetings.issues,
     //     <issues>/meetings), made at bootstrap / migration like the coordination one
     // 24: model fingerprint v3 = SHA-256 over the WHOLE file (8 MB
     //     pieces, memoized per path|size|mtime): same-size edits deep in the body are new
@@ -856,6 +858,98 @@
         var d = sig && tr.devices[sig.kid];
         if (!(sig && tr.admins[sig.kid] && d && d.status === "approved")) return Promise.resolve(false);
         return verifyData(signedPart(raw), sig).catch(function () { return false; });
+    }
+
+    /* ============================================================ clash rules (26)
+     * Project expected-clash rules for the 3D viewer's clash review,
+     * .liteaeco/clash-rules.json. Admins edit them in project-core
+     * (Settings > Clash rules); the viewer reads them when opened from the
+     * project and applies them read-only.
+     *   { version: 1, savedAt, rules: [rule], weights: [row], signature }
+     *   weights = class-pair priority weights (viewer cls-severity.js);
+     *   absent in a file = the viewer's default weights
+     *   rule = plain object; the viewer normalizes it (js/webifc/cls-rules.js
+     *   normalizeRule). The core only keeps the shape safe: objects with
+     *   an id, short strings, string lists, at most 50 rules.
+     * read(root) -> {rules|null, weights|null, exists, savedAt, _raw}
+     *               (null = no file / no list: the app's defaults)
+     * save(root, rules, weights) -> doc     verify(st, doc) -> Promise<bool>
+     * ================================================================== */
+    var CLASH_RULES_REL = ".liteaeco/clash-rules.json";
+    function cleanClashRules(list) {
+        var str = function (v, n) { return String(v == null ? "" : v).slice(0, n); };
+        var strs = function (v) { return (Array.isArray(v) ? v : []).slice(0, 20).map(function (x) { return str(x, 30); }); };
+        var classes = function (v) { return (Array.isArray(v) ? v : []).slice(0, 30).map(function (x) { return str(x, 60); }); };   // IFC class names (some exceed 30 chars)
+        return (Array.isArray(list) ? list : []).filter(function (r) { return r && typeof r === "object" && r.id; }).slice(0, 50).map(function (r) {
+            var size = Number(r.maxSizeMm);
+            var out = {
+                id: str(r.id, 60), name: str(r.name, 120), on: r.on !== false,
+                inner: strs(r.inner), host: strs(r.host),
+                relation: r.relation === "any" ? "any" : "embedded",
+                maxSizeMm: r.maxSizeMm != null && isFinite(size) && size > 0 ? size : null,
+                looseFittings: !!r.looseFittings, innerAny: !!r.innerAny,
+                innerTags: strs(r.innerTags), hostTags: strs(r.hostTags),
+                innerClasses: classes(r.innerClasses), hostClasses: classes(r.hostClasses)
+            };
+            if (r.nameKey) out.nameKey = str(r.nameKey, 40);
+            return out;
+        });
+    }
+    // class-pair weight rows (clash priority, viewer step 5); same shape
+    // safety as the rules, the viewer normalizes (cls-severity.js)
+    function cleanClashWeights(list) {
+        var str = function (v, n) { return String(v == null ? "" : v).slice(0, n); };
+        var strs = function (v) { return (Array.isArray(v) ? v : []).slice(0, 20).map(function (x) { return str(x, 30); }); };
+        var classes = function (v) { return (Array.isArray(v) ? v : []).slice(0, 30).map(function (x) { return str(x, 60); }); };
+        return (Array.isArray(list) ? list : []).filter(function (w) { return w && typeof w === "object" && w.id; }).slice(0, 50).map(function (w) {
+            var out = {
+                id: str(w.id, 60), name: str(w.name, 120), on: w.on !== false,
+                weight: (w.weight === "high" || w.weight === "low") ? w.weight : "medium",
+                aGroups: strs(w.aGroups), aClasses: classes(w.aClasses),
+                bGroups: strs(w.bGroups), bClasses: classes(w.bClasses)
+            };
+            if (w.nameKey) out.nameKey = str(w.nameKey, 40);
+            return out;
+        });
+    }
+    function clashRulesRead(root) {
+        return getFileByRel(root, CLASH_RULES_REL, false)
+            .then(function (fh) { return fh.getFile(); })
+            .then(function (f) { return f.text(); })
+            .then(function (t) {
+                var d = JSON.parse(t);
+                return {
+                    rules: cleanClashRules(d && d.rules),
+                    weights: d && Array.isArray(d.weights) ? cleanClashWeights(d.weights) : null,
+                    exists: true, savedAt: (d && d.savedAt) || null, _raw: d
+                };
+            })
+            .catch(function () { return { rules: null, weights: null, exists: false, savedAt: null, _raw: null }; });
+    }
+    function clashRulesSigned(doc) {
+        return { version: doc.version, savedAt: doc.savedAt, rules: doc.rules, weights: doc.weights || [] };
+    }
+    function clashRulesSave(root, rules, weights) {
+        var doc = { version: 1, savedAt: new Date().toISOString(), rules: cleanClashRules(rules), weights: cleanClashWeights(weights) };
+        var sp = (typeof signData === "function") ? signData(clashRulesSigned(doc)).catch(function () { return null; }) : Promise.resolve(null);
+        return sp.then(function (sig) {
+            if (sig) doc.signature = sig;
+            return getFileByRel(root, CLASH_RULES_REL, true);
+        }).then(function (fh) { return fh.createWritable(); })
+          .then(function (w) { return w.write(JSON.stringify(doc, null, 2)).then(function () { return w.close(); }); })
+          .then(function () { return doc; });
+    }
+    // same trust rule as stamps: no trust set up -> accepted; else the
+    // signature must come from an approved admin device
+    function clashRulesVerify(st, read) {
+        var tr = st && st.trust;
+        if (!tr || !tr.enabled) return Promise.resolve(true);
+        var raw = read && read._raw ? read._raw : read;
+        if (!raw || raw.version !== 1) return Promise.resolve(false);
+        var sig = raw.signature;
+        var d = sig && tr.devices[sig.kid];
+        if (!(sig && tr.admins[sig.kid] && d && d.status === "approved")) return Promise.resolve(false);
+        return verifyData(clashRulesSigned(raw), sig).catch(function () { return false; });
     }
 
     function bufToHex(buf) {
@@ -1803,9 +1897,11 @@
                     if (typeof p.ruleId === "string" && !badKey(p.ruleId)) delete state.access.rules[p.ruleId];
                     break;
                 case "project.geo":
-                    // {offset:{x,y,z}, source, byModel} - project-level georef
-                    // offset, prerequisite for the shared frag cache.
+                    // {offset:{x,y,z}, source, byModel, axes} - project-level georef
+                    // offset, prerequisite for the shared frag cache. The writing
+                    // app is kept for geoOffset() (build 27). Last event wins.
                     var geo = nmap(); safeAssign(geo, p); geo.ts = ev.ts; geo.author = ev.author;
+                    geo.app = ev.app || null;
                     state.project.geo = geo;
                     break;
                 case "model.version":
@@ -2735,7 +2831,11 @@
                     });
                 }
                 if (c.excludedClasses !== undefined && !Array.isArray(c.excludedClasses)) errors.push("clash.excludedClasses not an array");
+                // excluded name / type terms (clash panel, cls-names.js); optional
+                if (c.excludedNames !== undefined && !(Array.isArray(c.excludedNames) && c.excludedNames.every(function (x) { return typeof x === "string"; }))) errors.push("clash.excludedNames not an array of strings");
                 if (c.skipClassPairs !== undefined && typeof c.skipClassPairs !== "boolean") errors.push("clash.skipClassPairs not boolean");
+                // clash within one model (clash panel switch); optional
+                if (c.selfClash !== undefined && typeof c.selfClash !== "boolean") errors.push("clash.selfClash not boolean");
             }
         }
         return { ok: errors.length === 0, errors: errors };
@@ -2849,6 +2949,20 @@
         }).catch(function () { return { deleted: [] }; });
     }
 
+    /* Project georef offset of a replayed state, or null (build 27).
+     * Offsets are IFC axes (Z up), metres; new events say so (axes "ifc").
+     * An untagged one written by the Hub ("projects") came from the byte
+     * rebase: IFC axes, kept. An untagged one written by the viewer
+     * ("ifc_audit") may come from a scene-axes box (Y up): ignored, so the
+     * next viewer load derives a tagged one, which then wins. */
+    function projectGeoOffset(state) {
+        var g = state && state.project && state.project.geo;
+        var o = g && g.offset;
+        if (!o || typeof o !== "object") return null;
+        if (g.axes !== "ifc" && g.app === "ifc_audit") return null;
+        return { x: Number(o.x) || 0, y: Number(o.y) || 0, z: Number(o.z) || 0 };
+    }
+
     /* ---------------------------------------------------------------- export */
     W.liteAECO.cde = {
         CDE_BUILD: CDE_BUILD,
@@ -2890,6 +3004,7 @@
         readLog: readLog,
         clearLogCache: clearLogCache,
         replay: replay,
+        geoOffset: projectGeoOffset,
         loadState: loadState,
         scanFolder: scanFolder,
         hashFile: hashFile,
@@ -2903,6 +3018,7 @@
         isAdmin: isAdmin,
         people: { read: readPeopleCache, write: writePeopleCache },
         stamps: { read: stampsRead, save: stampsSave, verify: stampsVerify, seeds: stampSeeds },
+        clashRules: { read: clashRulesRead, save: clashRulesSave, verify: clashRulesVerify, rel: CLASH_RULES_REL },
         ensureStructure: ensureStructure,
         fingerprintIfc: fingerprintIfc,
         FP_ALGO: FP_ALGO,

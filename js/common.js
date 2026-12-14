@@ -191,12 +191,13 @@ const CATEGORIES = [
 // svgIcon: optional custom SVG file. Rendered as a CSS mask filled with
 //          currentColor, so it follows the same text-* colours as Lucide.
 const APPS = [
-    { id: 2, skipModal: false, icon: 'calendars', categories: ['ops', 'pm'], url: window.SITE_ROOT + 'tools/project-portfolio.html' },
-    { id: 26, skipModal: false, icon: 'file-text', categories: ['ops'], url: window.SITE_ROOT + 'tools/pdf-viewer.html' },
-    { id: 11, skipModal: false, icon: 'box', svgIcon: window.SITE_ROOT + 'img/tools/liteaeco-ifc-viewer.svg', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-viewer-audit.html' },
-    { id: 3, skipModal: false, icon: 'file-badge', categories: ['data', 'bim'], url: window.SITE_ROOT + 'tools/ids-generator.html' },
+    { id: 24, skipModal: false, icon: 'drafting-compass', categories: ['ops'], url: window.SITE_ROOT + 'tools/cadscope.html' },
+    { id: 26, skipModal: false, icon: 'file-text', categories: ['ops'], url: window.SITE_ROOT + 'tools/pdfscope.html' },
+    { id: 11, skipModal: false, icon: 'box', svgIcon: window.SITE_ROOT + 'img/tools/liteaeco-ifc-viewer.svg', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifcscope.html' },
+    { id: 3, skipModal: false, icon: 'file-badge', categories: ['data', 'bim'], url: window.SITE_ROOT + 'tools/ids-builder.html' },
 
     { id: 1, skipModal: false, icon: 'chart-bar', categories: ['pm', 'ops'], url: window.SITE_ROOT + 'tools/project-timeline.html', imageUrl: window.SITE_ROOT + 'img/tools/timeline.webp' },
+    { id: 2, skipModal: false, icon: 'calendars', categories: ['ops', 'pm'], url: window.SITE_ROOT + 'tools/project-portfolio.html' },
     { id: 17, skipModal: false, icon: 'user-group', categories: ['pm', 'ops'], url: window.SITE_ROOT + 'tools/organizational-chart.html', imageUrl: window.SITE_ROOT + 'img/tools/org-chart.webp' },
     { id: 12, skipModal: false, icon: 'list-todo', categories: ['pm'], url: window.SITE_ROOT + 'tools/meetings.html', imageUrl: window.SITE_ROOT + 'img/tools/meetings.webp' },
     { id: 13, skipModal: false, icon: 'table-2', categories: ['pm'], url: window.SITE_ROOT + 'tools/responsibility-matrix.html' },
@@ -206,7 +207,7 @@ const APPS = [
     { id: 18, skipModal: false, icon: 'zap', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-optimizer.html' },
     { id: 4, skipModal: false, icon: 'merge', rotation: 90, categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-merger.html' },
     
-    { id: 22, skipModal: false, icon: 'chart-spline', categories: ['pm'], url: window.SITE_ROOT + 'tools/monte-carlo-simulator.html' },
+    { id: 22, skipModal: false, icon: 'chart-bell-curve', categories: ['pm'], url: window.SITE_ROOT + 'tools/monte-carlo-simulator.html' },
     { id: 28, skipModal: false, icon: 'blocks', categories: ['data', 'bim'], url: window.SITE_ROOT + 'tools/ifc-property-manager.html' },
     { id: 8, skipModal: false, icon: 'square-arrow-right-exit', categories: ['data'], url: window.SITE_ROOT + 'tools/ifc-pset-export.html' },
     { id: 9, skipModal: false, icon: 'square-arrow-right-enter', rotation: 180, categories: ['data'], url: window.SITE_ROOT + 'tools/ifc-inject-properties.html' },
@@ -217,9 +218,8 @@ const APPS = [
     { id: 5, skipModal: false, icon: 'app-window-mac', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-application-changer.html' },
     { id: 10, skipModal: false, icon: 'map-pin', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-reposition.html' },
 
-    { id: 24, skipModal: false, icon: 'drafting-compass', categories: ['ops'], url: window.SITE_ROOT + 'tools/dxf-editor.html' },
-    { id: 25, skipModal: false, icon: 'columns-2', categories: ['ops'], url: window.SITE_ROOT + 'tools/dxf-compare.html' },
-    { id: 27, skipModal: false, icon: 'file-diff', categories: ['ops'], url: window.SITE_ROOT + 'tools/pdf-compare.html' },
+    // { id: 25, skipModal: false, icon: 'columns-2', categories: ['ops'], url: window.SITE_ROOT + 'tools/dxf-compare.html' },
+    // { id: 27, skipModal: false, icon: 'file-diff', categories: ['ops'], url: window.SITE_ROOT + 'tools/pdfscope.html?mode=compare' },
     // { id: 23, skipModal: false, icon: 'equal-not', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-compare.html' }, 
     // { id: 19, skipModal: false, icon: 'building', categories: ['ops'], url: window.SITE_ROOT + 'tools/COBIE_CMMS.html' },
     // { id: 14, skipModal: false, icon: 'arrow-down-up', categories: ['bim'], url: window.SITE_ROOT + 'tools/ifc-schema-changer.html' },
@@ -276,7 +276,7 @@ function renderLangMenu() {
         const name = LANG_NAMES[code] || upper;
         const selected = code === currentLang;
         return `<li role="option" data-value="${code}" aria-selected="${selected}"
-            class="px-3 py-1.5 text-[12px] font-semibold text-slate-700 cursor-pointer hover:bg-blue-50 whitespace-nowrap flex items-center justify-between gap-4 ${selected ? 'bg-blue-50 text-blue-700' : ''}">
+            class="px-3 py-1.5 text-[12px] font-semibold cursor-pointer hover:bg-blue-50 whitespace-nowrap flex items-center justify-between gap-4 ${selected ? 'bg-blue-50 text-blue-700' : 'text-slate-700'}">
             <span><span class="text-slate-400">${upper}</span> - ${name}</span>
         </li>`;
     }).join('');
@@ -443,11 +443,22 @@ document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') syncPreferredLanguage();
 });
 
+// The merged dictionary is cached because t() calls this for every string, and a rebuild
+// spreads every catalog key. CADScope's startup alone spent about 0.8 s here. The cache
+// is keyed on the identity of the catalog globals: language loading always assigns new
+// catalog objects (it never edits them in place), so any switch rebuilds the dictionary.
+// Callers must treat the result as read-only.
+let translationsCache = null;
+
 function getTranslations() {
-    const curGlobal = window.GLOBAL_I18N || {};
-    const curPage = window.PAGE_I18N || {};
     // EN_PAGE (opt-in, see loadLanguage) is the fallback layer when present
-    const basePage = window.EN_PAGE || window.BASE_PAGE || {};
+    const sources = [window.GLOBAL_I18N, window.PAGE_I18N, window.EN_PAGE || window.BASE_PAGE];
+    if (translationsCache && sources.every((source, i) => source === translationsCache.sources[i])) {
+        return translationsCache.merged;
+    }
+    const curGlobal = sources[0] || {};
+    const curPage = sources[1] || {};
+    const basePage = sources[2] || {};
 
     const merged = {
         ...BASE_GLOBAL,
@@ -464,6 +475,7 @@ function getTranslations() {
             ...curGlobal.apps?.[appId]
         };
     }
+    translationsCache = { sources, merged };
     return merged;
 }
 
@@ -507,7 +519,7 @@ function i18nApplyTo(root, dict) {
     if (!d) return;
     const scope = root || document;
     const all = (sel) => {
-        const list = [...scope.querySelectorAll(sel)];
+        const list = [...scope.querySelectorAll(sel)].filter(el => !window.PDFV_SITE || window.PDFV_SITE.canTranslate(el));
         if (scope !== document && scope.matches && scope.matches(sel)) list.unshift(scope);
         return list;
     };
@@ -1005,6 +1017,14 @@ function renderNav() {
             </div>`;
     }).join('');
 
+    // Donate — last row of the mobile menu, same place as on desktop (after Operations)
+    if (window._showDonation) {
+        mobileNav.innerHTML += `
+            <a href="${window.SITE_ROOT}info/fund.html" class="block text-left px-6 py-4 text-xs font-bold uppercase tracking-widest border-b border-slate-100 text-blue-600 hover:bg-slate-50 hover:text-blue-700 transition-colors focus:outline-none">
+                ${d.linkDonate || 'Donate'}
+            </a>`;
+    }
+
     applyUiLinkTarget(desktopNav);
     applyUiLinkTarget(mobileNav);
     if (window.lucide) lucide.createIcons();
@@ -1055,7 +1075,7 @@ function setupHelpButton() {
     // Prevent adding multiple buttons if this function runs twice
     if (document.getElementById('dynamic-help-btn')) return;
 
-    // 4. Convert filename to Help ID (e.g., "ifc-viewer-audit.html" -> "ifc-viewer-audit")
+    // 4. Convert filename to Help ID (e.g., "ifcscope.html" -> "ifcscope")
     const helpId = fileNameFull.replace('.html', '').toLowerCase().replace(/_/g, '-');
 
     // 5. Create the Help Button

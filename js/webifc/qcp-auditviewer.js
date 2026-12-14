@@ -7,29 +7,42 @@
 //      loads (the text parser's #id is the STEP line number, not the
 //      Fragments localId, so GlobalId is the only stable key).
 //
-//   2. Highlight non-compliant elements by category color via
-//      model.setColor()/resetColor() — the exact path main.js uses for
-//      its filter paint, so it is known to work. Colors distinguish IDS
-//      failures from QCheck error/warning/info.
+//   2. Highlight non-compliant elements by category color. Preferred:
+//      the host's element overlay (see-through fill, model never painted;
+//      P12, 2026-11-26), handed over as `overlay`. Fallback when the host
+//      gives none or the model lacks draw chunks: model.setColor() /
+//      resetColor(). Colors distinguish IDS failures from QCheck
+//      error/warning/info; one color per element, IDS first.
 //
 // DESIGN RULE: the audit must survive without this module. Every
 // engine touch is capability-guarded.
 //
 // INJECTION (no hard engine imports — main.js owns the engine):
-//   new QcpAuditViewer({ components, world, model, THREE, OBC, OBF })
+//   new QcpAuditViewer({ components, world, model, THREE, OBC, OBF, overlay })
+//   overlay (optional, main.js auditOverlayBridge):
+//     { canShow(model), show(model, groups, colors), clearModel(model) }
 //
 // PUBLIC API
 //   await buildBridge(localIds?)
 //   setSeverityColors({ids,qcError,qcWarning,qcInfo})
-//   await showFailing(failingGuids, byCategory)   // store + color
+//   await showFailing(failingGuids, byCategory, targets?) // store + color
+//   registryId()                             // __cooModels id of the bound model
 //   await showOnlySeverity(sev)              // 'none' clears, anything else colors
 //   setHighlightEnabled(bool)                // toggle the coloring on/off
 //   setOutlinerEnabled(bool)                 // alias of setHighlightEnabled (legacy)
+//   setOverlay(overlay)                      // host overlay bridge, or null
+//   await repaint()                          // redraw results (paint style changed)
 //   await focus(guid, {fit})
 //   clear()
 //   dispose()
 //
 //   failingGuids = { error:string[], warning:string[], info:string[] }
+//   targets      = { ids, qcError, qcWarning, qcInfo }: [{ expressId, guid, className }]
+//                  (preferred: keeps objects with duplicate or missing GlobalIds)
+//
+// MODEL BINDING: results belong to the model bound with setModel(). Paint,
+// reset and selection always act on that model, even after the user makes
+// another model active.
 // ============================================================
 
 const DEFAULT_COLORS = {
@@ -39,7 +52,7 @@ const DEFAULT_COLORS = {
 };
 
 export class QcpAuditViewer {
-  constructor({ components, world, model = null, THREE, OBC, OBF, selectById = null } = {}) {
+  constructor({ components, world, model = null, THREE, OBC, OBF, selectById = null, overlay = null } = {}) {
     this.components = components;
     this.world = world;
     this.model = model;
@@ -47,6 +60,10 @@ export class QcpAuditViewer {
     this.OBC = OBC;
     this.OBF = OBF;
     this._selectById = selectById; // host selection fn: (localId, source, opts) => void
+    this._overlay = overlay;       // host element overlay bridge (preferred paint path)
+    this._overlayModel = null;     // the model our overlay fill is shown on
+    this._paintQueue = Promise.resolve(); // serialises _paint() calls
+    this._clearGen = 0;            // bumped by clear(); a paint started before it gives way
 
     this.colors = { ...DEFAULT_COLORS };
     // 4-category outliner colors: IDS + the 3 QCheck severities
@@ -61,6 +78,8 @@ export class QcpAuditViewer {
     this.localToGuid = new Map();
 
     this._coloredIds = new Set();   // localIds currently colored by us
+    this._paintModel = null;        // the model those ids were colored on
+    this._targetIds = null;         // resolved targets: { ids, qcError, qcWarning, qcInfo } -> localIds
     this._lastFailing = null;       // { error:[], warning:[], info:[] }
     this._lastByCategory = null;    // { ids, qcError, qcWarning, qcInfo }
     this._highlightOn = true;
@@ -68,35 +87,132 @@ export class QcpAuditViewer {
     this._log = (m, l = "log") => console[l === "error" ? "error" : l === "warn" ? "warn" : "log"](`[qcp_viewer] ${m}`);
   }
 
+  // Bind another model. The previous model's paint is removed first.
   setModel(model) {
     this.clear();
     this.model = model;
     this.guidToLocal.clear();
     this.localToGuid.clear();
     this._coloredIds.clear();
+    this._targetIds = null;
   }
 
-  // Resolve the best model object for a given capability. main.js colors
-  // `state.currentModel` (exposed as window.viewerState/__appState) — that is
-  // the LIVE object that actually has setColor. The object handed to us via the
-  // engine-ready event can be a different/stale reference that only exposes the
-  // data-query methods, which is why setColor was "unavailable". So we build a
-  // candidate list (live current model first, then our injected model, then the
-  // FragmentsManager registry) and return the first one that has the method.
+  // The model this bridge reads and paints: the one bound with setModel().
+  // The engine-ready event can hand over a reference that lacks the colour
+  // methods, so another object with the SAME modelId (the live current model
+  // or a FragmentsManager entry) may stand in for a missing capability.
+  // A different model never does: local ids only mean something inside their
+  // own model, and the active model can change while results stay bound here.
+  // With no bound model, the live current model is used (legacy behaviour).
   _model(capability = null) {
     const candidates = [];
     const st = typeof window !== "undefined" ? window.viewerState || window.__appState : null;
     if (st && st.currentModel) candidates.push(st.currentModel);
-    if (this.model) candidates.push(this.model);
     try {
       const fm = this.components?.get?.(this.OBC.FragmentsManager);
       if (fm?.list && typeof fm.list[Symbol.iterator] === "function") {
         for (const [, m] of fm.list) if (m) candidates.push(m);
       }
     } catch (e) { /* ignore */ }
-    if (!capability) return candidates[0] || this.model || null;
-    for (const m of candidates) if (m && typeof m[capability] === "function") return m;
-    return candidates[0] || this.model || null;
+    const sameModel = (m) => m && m !== this.model && m.modelId != null && m.modelId === this.model.modelId;
+    const pool = this.model ? [this.model, ...candidates.filter(sameModel)] : candidates;
+    if (!capability) return pool[0] || null;
+    return pool.find((m) => typeof m[capability] === "function") || pool[0] || null;
+  }
+
+  // ---------------- rule results in 3D ----------------
+  // Local ids of failing objects in the bound model (verified, see _resolveTargets).
+  async localIdsForTargets(list) {
+    const resolved = await this._resolveTargets({ list: list || [] });
+    return resolved.list;
+  }
+
+  // Local ids in ANY loaded model (federation): express id verified by IFC
+  // class and GlobalId, then the GlobalId lookup. No cache: a one-off.
+  async _resolveInModel(model, list) {
+    if (!model || !list?.length) return [];
+    if (model === this.model) return this.localIdsForTargets(list);
+    const unwrap = (v) => (v && typeof v === "object" && "value" in v ? v.value : v);
+    const out = [];
+    const rest = [];
+    try {
+      for (let i = 0; i < list.length; i += 1000) {
+        const chunk = list.slice(i, i + 1000);
+        const data = await model.getItemsData(chunk.map((t) => t.expressId), { attributesDefault: false, attributes: ["GlobalId"] });
+        chunk.forEach((t, j) => {
+          const item = Array.isArray(data) && data.length === chunk.length ? data[j] : null;
+          const ok = item && String(unwrap(item._category) || "").toUpperCase() === t.className && (!t.guid || unwrap(item.GlobalId) === t.guid);
+          if (ok) out.push(t.expressId); else rest.push(t);
+        });
+      }
+    } catch (err) { rest.push(...list.filter((t) => !out.includes(t.expressId))); }
+    const guids = rest.filter((t) => t.guid).map((t) => t.guid);
+    if (guids.length && typeof model.getLocalIdsByGuids === "function") {
+      try {
+        const ids = await model.getLocalIdsByGuids(guids);
+        for (const id of ids || []) if (id !== null && id !== undefined) out.push(Number(id));
+      } catch (err) { /* unresolved objects stay unshown */ }
+    }
+    return out;
+  }
+
+  // Show only these objects: groups [{ modelId, targets }] across models.
+  async isolateGroups(groups) {
+    const ext = typeof window !== "undefined" ? window.__extViewer : null;
+    const reg = typeof window !== "undefined" ? window.__cooModels : null;
+    if (!ext?.isolate || !reg?.raw) return false;
+    const out = [];
+    for (const g of groups || []) {
+      const ids = await this._resolveInModel(reg.raw(g.modelId)?.model, g.targets);
+      if (ids.length) out.push({ modelId: g.modelId, localIds: ids });
+    }
+    if (!out.length) return false;
+    await ext.isolate(out);
+    return true;
+  }
+
+  // Select one model's objects: that model becomes active, then the host
+  // selection takes the ids (selection covers one model at a time).
+  async selectGroup(group) {
+    const sel = this._selectById || (typeof window !== "undefined" ? window.selectByExpressID : null);
+    const reg = typeof window !== "undefined" ? window.__cooModels : null;
+    if (!group || typeof sel !== "function" || !reg?.raw) return false;
+    const ids = await this._resolveInModel(reg.raw(group.modelId)?.model, group.targets);
+    if (!ids.length) return false;
+    const active = reg.list().find((m) => m.active);
+    if (!active || active.id !== group.modelId) { reg.setActive(group.modelId); await reg.activeSettled?.(); }
+    await sel(ids, "qcp", { fit: true });
+    return true;
+  }
+
+  // Undo isolateGroups: every model shows all its elements again.
+  async showAllModels() {
+    const ext = typeof window !== "undefined" ? window.__extViewer : null;
+    if (ext?.showAll) await ext.showAll();
+  }
+
+  // Registry id (window.__cooModels) of the bound model, or null.
+  registryId() {
+    const reg = typeof window !== "undefined" ? window.__cooModels : null;
+    if (!this.model || !reg?.list || !reg?.raw) return null;
+    for (const entry of reg.list()) {
+      const m = reg.raw(entry.id)?.model;
+      if (m && (m === this.model || (m.modelId != null && m.modelId === this.model.modelId))) return entry.id;
+    }
+    return null;
+  }
+
+  // Host selection acts on the ACTIVE model. Make the bound model active
+  // first, so a table row never selects the same local id in another model.
+  // The switch resets the selection asynchronously: wait for it to finish.
+  async _activateBoundModel() {
+    const reg = typeof window !== "undefined" ? window.__cooModels : null;
+    const id = this.registryId();
+    if (!id || !reg?.setActive) return;
+    const active = reg.list().find((m) => m.active);
+    if (active && active.id === id) return;
+    reg.setActive(id);
+    await reg.activeSettled?.();
   }
 
   get modelId() {
@@ -229,7 +345,8 @@ export class QcpAuditViewer {
   // ---------------- highlight ----------------
   // failingGuids: { error, warning, info } (severity, for the setColor fill)
   // byCategory:   { ids, qcError, qcWarning, qcInfo } (for the 4-color outliner)
-  async showFailing(failingGuids = {}, byCategory = null) {
+  async showFailing(failingGuids = {}, byCategory = null, targets = null) {
+    this._targetIds = targets ? await this._resolveTargets(targets) : null;
     this._lastFailing = {
       error: failingGuids.error || [],
       warning: failingGuids.warning || [],
@@ -240,68 +357,173 @@ export class QcpAuditViewer {
       ...this._lastFailing.error, ...this._lastFailing.warning, ...this._lastFailing.info,
       ...(byCategory ? [...byCategory.ids, ...byCategory.qcError, ...byCategory.qcWarning, ...byCategory.qcInfo] : []),
     ];
-    await this._ensureMapped(all);
+    if (!this._targetIds) await this._ensureMapped(all);
     await this._paint();
   }
 
+  // Failing objects -> local ids of the bound model. The express id is used
+  // when the model holds an item of the same IFC class at that id (and the
+  // same GlobalId, when the text model has one). That keeps objects whose
+  // GlobalId is duplicated or missing. Unverified objects fall back to the
+  // GlobalId lookup, which resolves one object per GlobalId; the rest stay
+  // unpainted rather than colouring a wrong element.
+  async _resolveTargets(targets) {
+    const byExpress = new Map();
+    for (const list of Object.values(targets)) for (const t of list || []) byExpress.set(t.expressId, t);
+    const verified = new Set();
+    const model = this._model("getItemsData");
+    const unwrap = (v) => (v && typeof v === "object" && "value" in v ? v.value : v);
+    if (model && typeof model.getItemsData === "function") {
+      const ids = [...byExpress.keys()];
+      const CHUNK = 1000;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const chunk = ids.slice(i, i + CHUNK);
+        try {
+          const data = await model.getItemsData(chunk, { attributesDefault: false, attributes: ["GlobalId"] });
+          if (!Array.isArray(data) || data.length !== chunk.length) continue;
+          chunk.forEach((id, j) => {
+            const item = data[j], t = byExpress.get(id);
+            const local = unwrap(item?._localId);
+            const category = String(unwrap(item?._category) || "").toUpperCase();
+            if (!item || (local != null && Number(local) !== id) || category !== t.className) return;
+            if (t.guid && unwrap(item.GlobalId) !== t.guid) return;
+            verified.add(id);
+          });
+        } catch (err) { this._log(`express id check failed: ${err.message}`, "warn"); }
+      }
+    }
+    const byGuid = [...byExpress.values()].filter((t) => !verified.has(t.expressId) && t.guid).map((t) => t.guid);
+    if (byGuid.length) await this._ensureMapped(byGuid);
+    const out = {};
+    for (const [category, list] of Object.entries(targets)) {
+      out[category] = (list || [])
+        .map((t) => (verified.has(t.expressId) ? t.expressId : this.guidToLocal.get(t.guid)))
+        .filter((id) => id !== undefined && id !== null);
+    }
+    return out;
+  }
+
   setHighlightEnabled(on) { this._highlightOn = !!on; return this._paint(); }
+  // Redraw the current results, e.g. after the host switched paint style.
+  repaint() { return this._paint(); }
   // kept for API compatibility — now just toggles the coloring on/off
   setOutlinerEnabled(on) { return this.setHighlightEnabled(on); }
 
+  // Host overlay bridge (main.js). Swapping it removes our current fill first.
+  setOverlay(overlay) {
+    if (overlay === this._overlay) return;
+    this._clearOverlay();
+    this._overlay = overlay || null;
+  }
+  get overlay() { return this._overlay; }
+
+  _clearOverlay() {
+    if (!this._overlayModel) return;
+    try { this._overlay?.clearModel?.(this._overlayModel); } catch (e) { /* model gone */ }
+    this._overlayModel = null;
+  }
+
+  // Remove our colours: the overlay fill and any setColor paint.
+  // Returns true when model colours were reset (fragments need an update).
   async _resetAll() {
-    const model = this._model("resetColor") || this._model("setColor");
-    if (this._coloredIds.size && model && typeof model.resetColor === "function") {
+    this._clearOverlay();
+    const model = this._paintModel || this._model("resetColor");
+    const hadPaint = this._coloredIds.size > 0;
+    if (hadPaint && model && typeof model.resetColor === "function") {
       try { await model.resetColor([...this._coloredIds]); } catch (e) { /* ignore */ }
     }
     this._coloredIds.clear();
+    this._paintModel = null;
+    return hadPaint;
   }
 
-  // Color non-compliant elements by category via setColor.
-  async _paint() {
-    await this._resetAll();
-    if (!this._highlightOn || this.guidToLocal.size === 0) { this._update(); return; }
-    await this._paintSetColor();
-    this._update();
+  // Paints run one at a time (Q4, 2026-11-30): inspections publish back to
+  // back, and overlapping paints could clear a fill another paint was still
+  // drawing. Each call waits for the previous one, so the last call wins.
+  _paint() {
+    const run = () => this._paintNow();
+    this._paintQueue = this._paintQueue.then(run, run);
+    return this._paintQueue;
   }
 
-  async _paintSetColor() {
-    const model = this._model("setColor");
-    if (!model || typeof model.setColor !== "function") { this._log("setColor unavailable on model", "warn"); return; }
+  // Show non-compliant elements by category: overlay first, setColor
+  // fallback. Fragments are updated only when the model's colours changed.
+  async _paintNow() {
+    let touched = await this._resetAll();
+    if (this._highlightOn && (this._targetIds || this.guidToLocal.size > 0)) {
+      const buckets = this._buckets();
+      if (!(await this._paintOverlay(buckets))) touched = (await this._paintSetColor(buckets)) || touched;
+    }
+    if (touched) this._update();
+  }
 
-    // priority order so an element flagged by several rules takes the most
-    // important color: IDS (red) > QCheck error > warning > info.
+  // [hex, localIds] in priority order, each element in one bucket only:
+  // IDS (red) > QCheck error > warning > info.
+  _buckets() {
     const c = this.catColors;
+    const toLocal = (guids) => (guids || []).map((g) => this.guidToLocal.get(g)).filter((id) => id !== undefined);
     let buckets;
-    if (this._lastByCategory) {
+    if (this._targetIds) {
+      const t = this._targetIds;
+      buckets = [[c.ids, t.ids], [c.qcError, t.qcError], [c.qcWarning, t.qcWarning], [c.qcInfo, t.qcInfo]];
+    } else if (this._lastByCategory) {
       buckets = [
-        [c.ids, this._lastByCategory.ids],
-        [c.qcError, this._lastByCategory.qcError],
-        [c.qcWarning, this._lastByCategory.qcWarning],
-        [c.qcInfo, this._lastByCategory.qcInfo],
+        [c.ids, toLocal(this._lastByCategory.ids)],
+        [c.qcError, toLocal(this._lastByCategory.qcError)],
+        [c.qcWarning, toLocal(this._lastByCategory.qcWarning)],
+        [c.qcInfo, toLocal(this._lastByCategory.qcInfo)],
       ];
     } else {
+      const failing = this._lastFailing || {};
       buckets = [
-        [this.colors.error, this._lastFailing.error],
-        [this.colors.warning, this._lastFailing.warning],
-        [this.colors.info, this._lastFailing.info],
+        [this.colors.error, toLocal(failing.error)],
+        [this.colors.warning, toLocal(failing.warning)],
+        [this.colors.info, toLocal(failing.info)],
       ];
     }
-
     const seen = new Set();
-    for (const [hex, guids] of buckets) {
-      const ids = [];
-      (guids || []).forEach((g) => {
-        if (seen.has(g)) return; seen.add(g);
-        const id = this.guidToLocal.get(g);
-        if (id !== undefined) ids.push(id);
-      });
+    return buckets.map(([hex, localIds]) => [hex, (localIds || []).filter((id) => !seen.has(id) && seen.add(id))]);
+  }
+
+  // See-through fill via the host overlay. False when unavailable or failed,
+  // so the caller falls back to setColor.
+  async _paintOverlay(buckets) {
+    const overlay = this._overlay;
+    const model = this._model("getItemDrawChunks");
+    if (!overlay?.show || !overlay.canShow?.(model)) return false;
+    const gen = this._clearGen;
+    try {
+      await overlay.show(model, buckets.map(([, ids]) => ids), buckets.map(([hex]) => hex));
+      // clear() ran while the fill was being built: take it down again
+      if (gen !== this._clearGen) {
+        try { overlay.clearModel?.(model); } catch (e) { /* model gone */ }
+        return true;
+      }
+      this._overlayModel = model;
+      const n = buckets.reduce((sum, [, ids]) => sum + ids.length, 0);
+      this._log(`overlay shows ${n} element(s)`);
+      return true;
+    } catch (err) {
+      this._log(`overlay failed, falling back to setColor: ${err.message}`, "warn");
+      try { overlay.clearModel?.(model); } catch (e) { /* ignore */ }
+      return false;
+    }
+  }
+
+  // Fallback: color the model itself. Returns true when anything was painted.
+  async _paintSetColor(buckets) {
+    const model = this._model("setColor");
+    if (!model || typeof model.setColor !== "function") { this._log("setColor unavailable on model", "warn"); return false; }
+    for (const [hex, ids] of buckets) {
       if (!ids.length) continue;
       try {
         await model.setColor(ids, new this.THREE.Color(hex));
         ids.forEach((id) => this._coloredIds.add(id));
+        this._paintModel = model;
       } catch (err) { this._log(`setColor failed: ${err.message}`, "error"); }
     }
     this._log(`colored ${this._coloredIds.size} element(s)`);
+    return this._coloredIds.size > 0;
   }
 
   async showOnlySeverity(sev) {
@@ -345,6 +567,7 @@ export class QcpAuditViewer {
     // Prefer the host app's own selection so tree, properties and edges stay in sync.
     const sel = this._selectById || (typeof window !== "undefined" ? window.selectByExpressID : null);
     if (typeof sel === "function") {
+      await this._activateBoundModel();
       try {
         await sel(id, "qcp", { fit: true });
         return true;
@@ -365,6 +588,7 @@ export class QcpAuditViewer {
     if (!list.length) { try { await sel(null, "qcp"); } catch (e) { /* ignore */ } return true; }
     await this._ensureMapped(list);
     const ids = list.map((g) => this.guidToLocal.get(g)).filter((id) => id !== undefined);
+    await this._activateBoundModel();
     try { await sel(ids, "qcp", { fit: false }); return true; }
     catch (e) { this._log(`bulk select failed: ${e.message}`, "warn"); return false; }
   }
@@ -396,6 +620,8 @@ export class QcpAuditViewer {
     log("color model has setColor", typeof cm?.setColor === "function");
     log("color model has resetColor", typeof cm?.resetColor === "function");
     log("color model has highlight", typeof cm?.highlight === "function");
+    log("overlay bridge present", !!this._overlay);
+    log("overlay can show bound model", !!this._overlay?.canShow?.(this._model("getItemDrawChunks")));
     log("color model has getLocalIdsByGuids", typeof cm?.getLocalIdsByGuids === "function");
     log("color model id", cm?.modelId ?? cm?.id ?? "(none)");
     log("data model has getItemsData", typeof dm?.getItemsData === "function");
@@ -423,12 +649,16 @@ export class QcpAuditViewer {
 
   // ---------------- clear / update / dispose ----------------
   clear() {
-    const model = this._model("resetColor") || this._model("setColor");
-    if (model && this._coloredIds.size && typeof model.resetColor === "function") {
+    this._clearGen++;
+    this._clearOverlay();
+    const model = this._paintModel || this._model("resetColor");
+    const hadPaint = this._coloredIds.size > 0;
+    if (model && hadPaint && typeof model.resetColor === "function") {
       try { model.resetColor([...this._coloredIds]); } catch (e) { /* ignore */ }
     }
     this._coloredIds.clear();
-    this._update();
+    this._paintModel = null;
+    if (hadPaint) this._update(); // the overlay redraws on its own
   }
 
   _update() {
@@ -447,5 +677,6 @@ export class QcpAuditViewer {
     this.guidToLocal.clear();
     this.localToGuid.clear();
     this._lastFailing = null;
+    this._targetIds = null;
   }
 }

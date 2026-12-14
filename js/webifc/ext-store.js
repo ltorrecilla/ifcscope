@@ -21,7 +21,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 export const EXT_SCHEMA_VERSION = 6;
 const LS_PREFIX = "ext_overlay:";
@@ -311,6 +311,8 @@ export class ExtStore {
   // ==========================================================
   _apply(cmd) {
     cmd.do();
+    // inside withoutHistory(): applied, announced, nothing else (see there)
+    if (this._noHistory) { this._emit(cmd.label); return; }
     this._undo.push(cmd);
     if (this._undo.length > 200) this._undo.shift();
     this._redo.length = 0;
@@ -345,6 +347,16 @@ export class ExtStore {
     this._undo.length = 0;
     this._redo.length = 0;
     this._emitHistory();
+  }
+  // Runs fn() with every mutation applied DIRECTLY: no undo entry, the
+  // user's redo stack kept, no "Unsaved changes", no session save per step.
+  // For derived (system) data that is not user work, e.g. Model
+  // Relationships results: Undo must never remove them. The caller saves
+  // the session once afterwards. Nesting is allowed. Returns fn's result.
+  withoutHistory(fn) {
+    this._noHistory = (this._noHistory || 0) + 1;
+    try { return fn(); }
+    finally { this._noHistory--; }
   }
 
   // ==========================================================
@@ -699,14 +711,25 @@ export class ExtStore {
       const mid = inc.modelId || defaultModel;
       return { sk: rowKey(mid, k), key: k, modelId: mid, inc };
     });
-    const prevRows = {};
-    for (const e of entries)
-      prevRows[e.sk] = list.rows[e.sk]
-        ? JSON.parse(JSON.stringify(list.rows[e.sk]))
-        : undefined;
+    // Undo/redo work PER VALUE (B7): undo puts back only what this merge
+    // set (the values of its own attribute ids, globalId / localId when it
+    // set them) and removes a row it created only if nothing else is left.
+    // Values written later on the same rows (other edits, derived results
+    // written without history) survive. Recorded on every do(), so a redo
+    // followed by another undo restores against the then-current rows.
+    let before = [];
+    const MISSING = {}; // marker: the attribute had no value before
     this._apply({
       label,
       do: () => {
+        before = entries.map((e) => {
+          const cur = list.rows[e.sk];
+          if (!cur) return { created: true };
+          const vals = {};
+          for (const aid of Object.keys(e.inc.values || {}))
+            vals[aid] = Object.prototype.hasOwnProperty.call(cur.values, aid) ? cur.values[aid] : MISSING;
+          return { created: false, vals, globalId: cur.globalId, localId: cur.localId };
+        });
         for (const e of entries) {
           const cur = list.rows[e.sk];
           if (!cur) {
@@ -725,10 +748,24 @@ export class ExtStore {
         }
       },
       undo: () => {
-        for (const e of entries) {
-          if (prevRows[e.sk] === undefined) delete list.rows[e.sk];
-          else list.rows[e.sk] = prevRows[e.sk];
-        }
+        entries.forEach((e, i) => {
+          const cur = list.rows[e.sk];
+          const b = before[i];
+          if (!cur || !b) return;
+          const merged = Object.keys(e.inc.values || {});
+          if (b.created) {
+            for (const aid of merged) delete cur.values[aid];
+            const left = Object.values(cur.values).some((v) => v !== "" && v != null);
+            if (!left) delete list.rows[e.sk];
+            return;
+          }
+          for (const aid of merged) {
+            if (b.vals[aid] === MISSING) delete cur.values[aid];
+            else cur.values[aid] = b.vals[aid];
+          }
+          if (e.inc.globalId) cur.globalId = b.globalId;
+          if (e.inc.localId != null) cur.localId = b.localId;
+        });
       },
     });
     return true;
@@ -742,10 +779,11 @@ export class ExtStore {
     for (const k of rowKeys) if (list.rows[k]) snap[k] = JSON.parse(JSON.stringify(list.rows[k]));
     const keys = Object.keys(snap);
     if (!keys.length) return false;
+    let clock = 0; // system clock at delete time (see _restoreDeletedRow)
     this._apply({
       label,
-      do: () => { for (const k of keys) delete list.rows[k]; },
-      undo: () => { for (const k of keys) list.rows[k] = snap[k]; },
+      do: () => { clock = this._sysClock || 0; for (const k of keys) delete list.rows[k]; },
+      undo: () => { for (const k of keys) this._restoreDeletedRow(list, k, snap[k], clock); },
     });
     return true;
   }
@@ -755,12 +793,32 @@ export class ExtStore {
     const row = list.rows[rowKey];
     if (!row) return false;
     const copy = JSON.parse(JSON.stringify(row));
+    let clock = 0;
     this._apply({
       label: "row:delete",
-      do: () => delete list.rows[rowKey],
-      undo: () => (list.rows[rowKey] = copy),
+      do: () => { clock = this._sysClock || 0; delete list.rows[rowKey]; },
+      undo: () => this._restoreDeletedRow(list, rowKey, copy, clock),
     });
     return true;
+  }
+
+  // ---- derived (system) column freshness, for row-delete undo (B7) ----
+  // Every rewrite of derived columns stamps them with a rising clock. A
+  // deleted row brought back by undo keeps its user values, but a derived
+  // value of a column rewritten after the delete is stale: the current
+  // row's value is used (a re-run may have recreated the row), else none.
+  stampSystemAttrs(attrIds) {
+    this._sysClock = (this._sysClock || 0) + 1;
+    if (!this._sysStamp) this._sysStamp = new Map();
+    for (const id of attrIds || []) this._sysStamp.set(id, this._sysClock);
+  }
+  _restoreDeletedRow(list, key, snap, clockAtDelete) {
+    const stale = (aid) => (this._sysStamp?.get(aid) || 0) > clockAtDelete;
+    const row = JSON.parse(JSON.stringify(snap)); // the snapshot serves every undo
+    for (const aid of Object.keys(row.values || {})) if (stale(aid)) delete row.values[aid];
+    const cur = list.rows[key];
+    if (cur) for (const [aid, v] of Object.entries(cur.values || {})) if (stale(aid)) row.values[aid] = v;
+    list.rows[key] = row;
   }
 
   // non-undoable session-level updates (localId re-resolution on load)

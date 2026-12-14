@@ -23,6 +23,8 @@
 // ============================================================
 
 import { attachBcfCde } from "./coo-bcf-cde.js";
+import { imageStamp, markupApplies } from "./coo-markup.js";
+import { clashLinkOf, runTopicBatch } from "./coo-bcf-batch.js";
 import {
   BCF_STATUSES, BCF_TYPES, BCF_DISCIPLINES, BCF_PRIORITIES, BCF_STAGES, createTopicQueries,
 } from "./coo-bcf-shared.js";
@@ -31,7 +33,7 @@ import {
 // here for the dock and older importers
 export { BCF_STATUSES, BCF_TYPES, BCF_DISCIPLINES, BCF_PRIORITIES, BCF_STAGES };
 
-export const COO_BUILD = 8; // v8: touchMeta (a reassigned federation shows at once); v7: v7: federation / models per topic (federationOf, modelsOf, setTopicMeta) for the scope filter; v6: running issue number (setNumbers / numberOf), search by number; v5: value lists + search/dashboard from coo-bcf-shared.js (same answers as the hub); v4: project mode (M4)
+export const COO_BUILD = 14; // v14: issues from code (P10 A10): createTopic takes selection GUIDs and grouped finding keys (clashKeys), createTopics runs a batch (rights once, prepare per item, Stop, one change event; coo-bcf-batch.js); v13: the clash link keeps a finding kind (P10 A9: Structure check findings), a structure-born topic repaints its finding through __alnRestoreIssue; v12: markup kept in this browser for "Edit markup" (markupOf, D17); v11: setSnapshotImage (a marked-up screenshot replaces the viewpoint snapshot); v10: viewpoints restore without transition, linked clash painted through __clsRestoreIssue; v9: issue cameras keep ortho zoom and a valid up vector; v8: touchMeta (a reassigned federation shows at once); v7: v7: federation / models per topic (federationOf, modelsOf, setTopicMeta) for the scope filter; v6: running issue number (setNumbers / numberOf), search by number; v5: value lists + search/dashboard from coo-bcf-shared.js (same answers as the hub); v4: project mode (M4)
 
 const AUTHOR_KEY = "coo_bcf_author";
 const DB_NAME = "liteaeco-bcf";
@@ -91,6 +93,35 @@ async function dbPut(key, value) {
   });
 }
 
+// ------------------------------------------------------------
+// viewpoint camera
+// ------------------------------------------------------------
+// Up of a camera that never rolls (the viewer's never does), scene axes (Y up).
+// Looking straight down, the turn of the plan survives in the tiny horizontal
+// part of the direction; with none at all, north is up (south from below).
+export function cameraUpOf({ x, y, z }) {
+  const len = Math.hypot(x, y, z) || 1;
+  const dx = x / len, dy = y / len, dz = z / len;
+  const flat = Math.hypot(dx, dz);
+  if (flat < 1e-12) return { x: 0, y: 0, z: dy < 0 ? -1 : 1 };
+  return { x: (-dx * dy) / flat, y: flat, z: (-dz * dy) / flat };
+}
+
+// The library writes the direction turned 90 degrees about X as the up vector:
+// parallel to the view looking east or west, upside down looking south.
+// BCF is Z up: scene (x, y, z) is written as (x, -z, y).
+export function fixUpVectorXml(xml, direction) {
+  const u = cameraUpOf(direction);
+  return xml.replace(
+    /<CameraUpVector>[\s\S]*?<\/CameraUpVector>/,
+    `<CameraUpVector>
+      <X>${u.x}</X>
+      <Y>${-u.z}</Y>
+      <Z>${u.y}</Z>
+    </CameraUpVector>`,
+  );
+}
+
 // ============================================================
 // core
 // ============================================================
@@ -122,10 +153,17 @@ export function initBcfCore() {
   const markers = new Map();   // topicGuid -> { x, y, z } scene coords
   // view context per topic (app-side, mirrors what cannot travel in BCF):
   //   models: [{ fileName, tag, size, lastModified }]  visible at creation
-  //   clash:  { pairKey, clashKey, engine } when raised on a focused clash
+  //   clash:  { pairKey, clashKey, engine } when raised on a focused clash;
+  //           + kind (P10 A9) when raised on a Structure check finding
+  //           ("missing", "opening-moved", ...; "aln:" clash keys);
+  //           + clashKeys (P10 A10) when one issue groups several findings
+  //           (clashKey stays the first of them; coo-bcf-batch.js)
   //   planes: [{ normal, point }] user section planes (also written to the
   //           viewpoint's native clippingPlanes when the library supports it)
   const contexts = new Map();  // topicGuid -> { models, clash, planes }
+  // markup kept for re-editing (D17), this browser only, never in a .bcf:
+  // { original: dataURL, shapes: [...], stamp: imageStamp(applied PNG) }
+  const markups = new Map();   // topicGuid -> markup record
   let loadedProjectKey = null;
   let saveTimer = null;
   let suspended = false; // true while (re)loading, to avoid save loops
@@ -173,8 +211,37 @@ export function initBcfCore() {
       for (const t of bcf.list.values()) if (!(t.labels instanceof Set)) t.labels = new Set(t.labels || []);
     } catch (e) { /* read-only list variant */ }
   }
+  // every .bcf we write goes through this first. Project folders only take
+  // viewpoint files that are new or edited here, so stored ones stay as they are.
+  const healedViewpoints = new WeakSet();
+  function healViewpoints() {
+    try {
+      for (const vp of viewpoints.list.values()) {
+        if (healedViewpoints.has(vp) || typeof vp.serialize !== "function") continue;
+        const serialize = vp.serialize.bind(vp);
+        vp.serialize = async (...args) => {
+          const xml = await serialize(...args);
+          return vp.camera?.camera_direction ? fixUpVectorXml(xml, vp.direction) : xml;
+        };
+        healedViewpoints.add(vp);
+      }
+    } catch (err) {
+      console.warn("[coo-bcf] viewpoint up vector fix failed", err);
+    }
+  }
+  // updateCamera() stores the frustum height without the zoom, and a fixed up
+  async function captureCamera(vp) {
+    const height = ctx.orthoViewHeight?.(); // before the await: the view may move
+    const done = await vp.updateCamera?.();
+    const cam = vp.camera;
+    if (cam && height > 0 && "view_to_world_scale" in cam) cam.view_to_world_scale = height;
+    if (cam?.camera_direction) cam.camera_up_vector = cameraUpOf(cam.camera_direction);
+    return done;
+  }
+
   async function saveNow() {
     healTopics();
+    healViewpoints();
     try {
       const data = await bcf.export();
       const buf = data instanceof Blob ? await data.arrayBuffer() : data.buffer || data;
@@ -183,6 +250,7 @@ export function initBcfCore() {
         snapshots: Object.fromEntries(snapshots),
         markers: Object.fromEntries(markers),
         contexts: Object.fromEntries(contexts),
+        markups: Object.fromEntries(markups),
         savedAt: Date.now(),
       });
     } catch (err) {
@@ -208,6 +276,9 @@ export function initBcfCore() {
       contexts.clear();
       for (const [g, c] of Object.entries(rec.contexts || {}))
         if (c && typeof c === "object") contexts.set(g, c);
+      markups.clear();
+      for (const [g, m] of Object.entries(rec.markups || {}))
+        if (m && typeof m.original === "string" && m.stamp) markups.set(g, m);
       hydrateSnapshotsFromViewpoints(); // natives win over the stored cache
     } catch (err) {
       console.warn("[coo-bcf] restore failed", err);
@@ -217,9 +288,11 @@ export function initBcfCore() {
     }
   }
 
-  // every mutation persists + notifies the UIs
+  // every mutation persists + notifies the UIs (a batch of issues from
+  // code notifies once at its end: createTopics sets batching)
+  let batching = false;
   for (const ev of ["onItemSet", "onItemUpdated", "onItemDeleted"]) {
-    bcf.list[ev]?.add?.(() => { scheduleSave(); emit(); });
+    bcf.list[ev]?.add?.(() => { scheduleSave(); if (!batching) emit(); });
   }
 
   // (re)load when a project opens / changes
@@ -317,7 +390,16 @@ export function initBcfCore() {
   }
 
   // ---------- topic operations ----------
-  async function createTopic(fields) {
+  // createTopic(fields, opts): the one way to make an issue, for the form
+  // and for code (P10 A10). fields: title, description, type, priority,
+  // stage, labels, assignedTo, dueDate, marker {x,y,z} (scene),
+  // clash (link: pairKey, clashKey | clashKeys, engine, kind),
+  // selection [GlobalId] (replaces the viewer selection in the viewpoint).
+  // The camera, section planes and visible models are read from the viewer
+  // as it is now: a caller sets the view first. opts.batch: no fallback to
+  // the clash focused in the review dock; opts.quiet: no change event (the
+  // batch sends one at the end). Resolves the topic, or null when refused.
+  async function createTopic(fields, opts = {}) {
     if (refused()) return null;
     const topic = bcf.create({
       title: fields.title || "Untitled issue",
@@ -333,7 +415,7 @@ export function initBcfCore() {
     if (fields.marker && isFinite(fields.marker.x))
       markers.set(topic.guid, { x: fields.marker.x, y: fields.marker.y, z: fields.marker.z });
     // view context: visible models, focused clash, section planes
-    const context = captureContext(fields);
+    const context = captureContext(fields, opts);
     if (context.models.length || context.clash || context.planes.length)
       contexts.set(topic.guid, context);
     // viewpoint from the current camera + selection GUIDs; the NATIVE
@@ -345,10 +427,11 @@ export function initBcfCore() {
     try { vp = viewpoints.create(); vp.world = world; diag.viewpoint = true; }
     catch (err) { console.warn("[coo-bcf] viewpoint create failed", err); }
     if (vp) {
-      try { forceRenderNow(); await vp.updateCamera?.(); diag.camera = true; }
+      try { forceRenderNow(); await captureCamera(vp); diag.camera = true; }
       catch (err) { console.warn("[coo-bcf] viewpoint camera/snapshot failed", err); }
       try {
-        const guids = await ctx.selectionGuids?.();
+        const guids = Array.isArray(fields.selection) ? fields.selection.filter((g) => typeof g === "string" && g)
+          : await ctx.selectionGuids?.();
         if (guids?.length) {
           const target =
             vp.selectionComponents instanceof Set ? vp.selectionComponents
@@ -379,8 +462,31 @@ export function initBcfCore() {
     }
     touch(topic.guid, ["__new"]);
     scheduleSave();
-    emit();
+    if (!opts.quiet) emit();
     return topic;
+  }
+
+  // createTopics(items, { prepare, signal, onProgress }): issues from code
+  // (P10 A10). items: [{ fields, ... }]. Rights are asked once (one notice
+  // when refused); prepare(item, i) sets the view of each issue before it
+  // is captured; an AbortSignal stops between issues and keeps the ones
+  // made. One change event at the end. Same write gate, project files and
+  // numbering as the form (each issue goes through createTopic).
+  async function createTopics(items, hooks = {}) {
+    let res;
+    batching = true;
+    try {
+      res = await runTopicBatch(items, {
+        canWrite: () => (gate ? gate() : true),
+        prepare: hooks.prepare,
+        signal: hooks.signal,
+        onProgress: hooks.onProgress,
+        create: (fields) => createTopic(fields, { quiet: true, batch: true }),
+      });
+    } finally { batching = false; }
+    if (res.refused) window.dispatchEvent(new CustomEvent("coo-bcf-notice", { detail: { message: res.refused } }));
+    if (res.created.length) emit();
+    return res;
   }
 
   function updateTopic(guid, fields) {
@@ -413,7 +519,7 @@ export function initBcfCore() {
         const vp = viewpoints.create();
         vp.world = world;
         forceRenderNow();
-        await vp.updateCamera?.(); // valid camera required by the schema
+        await captureCamera(vp); // valid camera required by the schema
         const bytes = dataUrlToBytes(imageDataUrl);
         if (bytes && vp.snapshot) viewpoints.snapshots.set(vp.snapshot, bytes);
         topic.viewpoints.add(vp.guid);
@@ -485,7 +591,7 @@ export function initBcfCore() {
       if (vp) {
         vp.world = world;
         forceRenderNow();
-        await vp.updateCamera?.(); // camera + NATIVE snapshot in one step
+        await captureCamera(vp); // camera + NATIVE snapshot in one step
         const native = nativeSnapshotDataUrl(vp);
         if (native) snapshots.set(guid, native);
       }
@@ -497,22 +603,60 @@ export function initBcfCore() {
       if (!snap) return false;
       snapshots.set(guid, snap);
     }
+    markups.delete(guid);   // a new camera screenshot: the old markup is gone
     touch(guid, ["__snapshot"]);
     scheduleSave();
     emit();
     return true;
   }
 
-  function captureContext(fields) {
+  // Replace the issue screenshot with an edited image (markup editor, P13).
+  // The PNG becomes the first viewpoint's snapshot: it travels in the
+  // exported .bcf and, through "__snapshot", in the project file (the Hub
+  // shows it from there). The display cache shows it at once.
+  // bytes: PNG Uint8Array; dataUrl: the same image for <img>.
+  // markup (optional): { original, shapes } kept here for "Edit markup";
+  // the original is the clean screenshot the shapes were drawn on.
+  function setSnapshotImage(guid, bytes, dataUrl, markup = null) {
+    const topic = bcf.list.get(guid);
+    if (!topic || !(bytes instanceof Uint8Array) || !bytes.length) return false;
+    if (refused()) { emit(); return false; }
+    const vp = firstViewpointOf(topic);
+    if (!vp?.snapshot) {
+      console.warn("[coo-bcf] no viewpoint to carry the edited screenshot", guid);
+      return false;
+    }
+    viewpoints.snapshots.set(vp.snapshot, bytes);
+    snapshots.set(guid, dataUrl || nativeSnapshotDataUrl(vp));
+    if (markup && typeof markup.original === "string" && markup.original)
+      markups.set(guid, { original: markup.original, shapes: Array.isArray(markup.shapes) ? markup.shapes : [], stamp: imageStamp(bytes) });
+    else markups.delete(guid);
+    touch(guid, ["__snapshot"]);
+    scheduleSave();
+    emit();
+    return true;
+  }
+
+  // { original, shapes } to continue the markup of an issue, or null: none
+  // kept in this browser, or the issue now shows another image
+  function markupOf(guid) {
+    const rec = markups.get(guid);
+    if (!rec) return null;
+    const vp = firstViewpointOf(bcf.list.get(guid));
+    const current = vp ? viewpoints.snapshots?.get?.(vp.snapshot) : null;
+    return markupApplies(rec, current) ? { original: rec.original, shapes: rec.shapes } : null;
+  }
+
+  function captureContext(fields, opts = {}) {
     const out = { models: [], clash: null, planes: [] };
     try { out.models = (ctx.visibleModels?.() || []).map(({ fileName, tag, size, lastModified }) => ({ fileName, tag, size, lastModified })); }
     catch (e) { /* bridge older than this feature */ }
     try { out.planes = ctx.clippingPlanes?.() || []; } catch (e) { /* ditto */ }
     // explicit clash from the caller wins; otherwise the clash currently
-    // focused in the review dock (raised "while looking at it")
-    const focused = fields?.clash || window.__clsFocused?.() || null;
-    if (focused?.pairKey && focused?.clashKey)
-      out.clash = { pairKey: focused.pairKey, clashKey: focused.clashKey, engine: focused.engine ?? null };
+    // focused in the review dock (raised "while looking at it"). A batch
+    // never borrows the focused clash.
+    const focused = fields?.clash || (opts.batch ? null : window.__clsFocused?.()) || null;
+    out.clash = clashLinkOf(focused);
     return out;
   }
   function writeNativeClipping(vp, planes) {
@@ -569,37 +713,67 @@ export function initBcfCore() {
     const topic = bcf.list.get(guid);
     const vp = firstViewpointOf(topic);
     const c = contexts.get(guid);
-    let ok = false;
-    if (vp) {
-      try {
-        vp.world = world; // imported viewpoints arrive without one
-        await vp.go?.();
-        updateFragmentsAfterCameraJump();
-        ok = true;
-      } catch (err) {
-        console.warn("[coo-bcf] viewpoint restore failed", err);
-      }
-    }
     // section planes: our copy is authoritative for our own topics; for
     // imported topics fall back to the viewpoint's native clippingPlanes.
     // Applied through the app bridge (go() does not drive OBC.Clipper here).
-    if (typeof ctx.applyClippingPlanes === "function") {
-      let planes = c?.planes?.length ? c.planes : nativeClippingOf(vp);
+    const applyPlanes = () => {
+      if (typeof ctx.applyClippingPlanes !== "function") return;
+      const planes = c?.planes?.length ? c.planes : nativeClippingOf(vp);
       if (planes.length) {
         try { ctx.applyClippingPlanes(planes); } catch (e) { /* logged in bridge */ }
       }
-    }
+    };
+    let ok = false, going = null;
+    const failed = (err) => console.warn("[coo-bcf] viewpoint restore failed", err);
+    const aim = () => {
+      if (vp) {
+        try {
+          vp.world = world; // imported viewpoints arrive without one
+          // Trap: never with a transition. With smoothTime 0 the controls skip
+          // "rest", so go() stayed pending until some later eased move.
+          // Visibility is show()'s: go() would not wait for the paint queue.
+          going = vp.go({ transition: false, applyVisibility: false }).then(() => true, failed);
+          // go() has already switched and aimed when it returns its promise
+          ctx.completeViewpointRestore?.(vp.camera?.view_to_world_scale);
+        } catch (err) {
+          failed(err);
+        }
+      }
+      applyPlanes();
+    };
+    const show = async () => {
+      if (!(await going)) return;
+      try {
+        await vp.applyVisibility();
+        updateFragmentsAfterCameraJump();
+        ok = true;
+      } catch (err) {
+        failed(err);
+      }
+    };
     // clash-born topic: bring the review paint back (colors, bubble, in the
-    // user's current review mode) once both models are present
-    if (c?.clash?.pairKey) {
-      const chk = modelCheck(guid);
+    // user's current review mode) once both models are present.
+    // Structure check findings ("aln:" keys, P10 A9) live in their own
+    // sets: they are painted after the restore, through __alnRestoreIssue.
+    const structure = !!c?.clash?.pairKey && String(c.clash.clashKey || "").startsWith("aln:");
+    let clash = null;
+    if (c?.clash?.pairKey && !structure) {
       const store = (typeof window.__clsStoreGet === "function" ? window.__clsStoreGet() : window.__clsStore);
       const exists = store?.getSet?.(c.clash.pairKey)?.clashes?.has?.(c.clash.clashKey);
-      if (exists && !chk.missing.length) {
-        window.dispatchEvent(new CustomEvent("cls-focus", {
-          detail: { pairKey: c.clash.pairKey, clashKey: c.clash.clashKey, fromBcf: true },
-        }));
-      }
+      if (exists && !modelCheck(guid).missing.length) clash = c.clash;
+    }
+    // the clash panel owns the paint queue; without it there is nothing to paint
+    if (typeof window.__clsRestoreIssue === "function") {
+      await window.__clsRestoreIssue({ aim, show, clash });
+    } else {
+      aim();
+      await show();
+    }
+    // a structure finding is painted on top of the restored view (camera
+    // kept); any other topic takes a pinned structure paint away
+    if (typeof window.__alnRestoreIssue === "function") {
+      const link = structure && ok && !modelCheck(guid).missing.length ? c.clash : null;
+      try { await window.__alnRestoreIssue(link); } catch (err) { console.warn("[coo-bcf] structure finding restore failed", err); }
     }
     return ok;
   }
@@ -623,6 +797,7 @@ export function initBcfCore() {
   // ---------- import / export ----------
   async function exportBcfFile() {
     healTopics();
+    healViewpoints();
     const data = await bcf.export();
     const file = new File([data], (window.__cooProject?.currentName || "project") + ".bcf");
     const a = document.createElement("a");
@@ -691,6 +866,7 @@ export function initBcfCore() {
         snapshots.delete(g);
         markers.delete(g);
         contexts.delete(g);
+        markups.delete(g);
       }
     } finally {
       suspended = false;
@@ -736,6 +912,7 @@ export function initBcfCore() {
     const topic = bcf.list.get(guid);
     if (!topic) return null;
     healTopics();
+    healViewpoints();
     const data = await bcf.export([topic]);
     const buf = data instanceof Blob ? await data.arrayBuffer() : (data.buffer || data);
     return new Uint8Array(buf);
@@ -777,7 +954,7 @@ export function initBcfCore() {
     try {
       for (const g of guids || []) {
         try { bcf.list.delete(g); } catch { /* read-only list variant */ }
-        snapshots.delete(g); markers.delete(g); contexts.delete(g); meta.delete(g);
+        snapshots.delete(g); markers.delete(g); contexts.delete(g); meta.delete(g); markups.delete(g);
       }
     } finally { suspended = false; }
     scheduleSave();
@@ -810,6 +987,7 @@ export function initBcfCore() {
     dashboard,
     isClosed,
     createTopic,
+    createTopics,
     updateTopic,
     addComment,
     commentImage,
@@ -818,6 +996,8 @@ export function initBcfCore() {
     allMarkers,
     snapshots,
     updateSnapshot,
+    setSnapshotImage,
+    markupOf,
     goToViewpoint,
     contextOf,
     modelCheck,

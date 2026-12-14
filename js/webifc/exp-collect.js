@@ -8,7 +8,9 @@
 //   listStoreys(modelIds)            → merged storey rows for the UI
 //   listClasses(modelIds)            → [{ ifcClass, count }]
 //   resolveScope(cfg)                → [{ modelId, fileName, tag, model,
-//                                         localIds, storeyOf: Map, classOf: Map }]
+//                                         localIds, storeyOf: Map, classOf: Map,
+//                                         hidden?: true when Visible only finds the model hidden whole }]
+//   viewOf(modelId)                  → viewer visibility of one model (bridge)
 //
 // cfg:
 //   modelIds:  string[]
@@ -20,7 +22,7 @@
 // wizard); IFCSPACE stays optional (it is a class the user can tick).
 // ============================================================
 
-export const EXP_COLLECT_BUILD = 1;
+export const EXP_COLLECT_BUILD = 2;
 
 const EXCLUDED_CLASSES = new Set([
   "IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY",
@@ -29,6 +31,8 @@ const EXCLUDED_CLASSES = new Set([
 ]);
 // hidden by default in the class list (still selectable via search)
 const DEFAULT_OFF_CLASSES = new Set(["IFCSPACE", "IFCVIRTUALELEMENT"]);
+// Visible only: spaces follow the viewer (D65), virtual elements stay out
+const VISIBLE_SCOPE_OFF_CLASSES = new Set(["IFCVIRTUALELEMENT"]);
 
 function coo() {
   return typeof window !== "undefined" ? window.__cooModels : null;
@@ -151,10 +155,21 @@ export async function listStoreys(modelIds) {
 }
 
 // ─── visibility / selection ─────────────────────────────────────────────────
-// Set<localId> of what is actually visible for this model, or null = all.
-// Viewer restriction (isolate / classifier / user-hidden), active model
-// only; null = everything. fragments' model.visibleItems is NOT usable here:
-// it is a different id space (probed: 237 ids, zero overlap with localIds).
+// What the viewer shows of one model, from the viewer's own state (P19
+// Release 2, D64): { hiddenAll, keep: Set|null, hide: Set, spacesHidden }
+// or null when the bridge is missing. Every model, user hides included.
+// fragments' model.visibleItems is NOT usable here: it is a different id
+// space (probed: 237 ids, zero overlap with localIds).
+export function viewOf(modelId) {
+  const view = coo()?.visibilityOf?.(modelId);
+  return view && typeof view === "object" ? view : null;
+}
+// Ids of `ids` the view shows (keep set, minus hidden ids). Numbers.
+function shownByView(ids, view) {
+  if (view.hiddenAll) return [];
+  return ids.filter((id) => (!view.keep || view.keep.has(id)) && !view.hide.has(id));
+}
+// older bridge (visibleIds only): Set or null = everything
 async function visibleSetOf(model, modelId) {
   const ids = coo()?.visibleIds?.(modelId);
   if (ids instanceof Set) return ids;
@@ -179,13 +194,23 @@ export async function resolveScope(cfg) {
     const raw = rawOf(m.id);
     const model = raw?.model;
     if (!model) continue;
-    if (scope === "visible" && !m.visible) continue;
+    // Visible only follows the screen (D64): a model shown nowhere (eye off,
+    // Models checkbox off) stays in the list with no ids, so callers can
+    // name it as skipped.
+    const view = scope === "visible" ? viewOf(m.id) : null;
+    if (scope === "visible" && (!m.visible || view?.hiddenAll)) {
+      out.push({ modelId: m.id, fileName: m.fileName, tag: m.tag, model, localIds: [], storeyOf: null, classOf: null, hidden: true });
+      continue;
+    }
 
     const classOf = await classMapOf(model);
     let ids = [...classOf.keys()];
 
+    // Visible only keeps spaces when the viewer shows them (D65): the view
+    // hides them otherwise. Other scopes drop them by default, as before.
+    const defaultOff = view ? VISIBLE_SCOPE_OFF_CLASSES : DEFAULT_OFF_CLASSES;
     if (wantClasses) ids = ids.filter((id) => wantClasses.has(classOf.get(id)));
-    else ids = ids.filter((id) => !DEFAULT_OFF_CLASSES.has(classOf.get(id)));
+    else ids = ids.filter((id) => !defaultOff.has(classOf.get(id)));
 
     let storeyOf = null;
     if (scope === "storeys" || cfg.needStoreys) {
@@ -193,8 +218,11 @@ export async function resolveScope(cfg) {
       if (wantStoreys) ids = ids.filter((id) => wantStoreys.has(storeyKey(storeyOf.get(id))));
     }
     if (scope === "visible") {
-      const vis = await visibleSetOf(model, m.id);
-      if (vis) ids = ids.filter((id) => vis.has(id));
+      if (view) ids = shownByView(ids, view);
+      else {
+        const vis = await visibleSetOf(model, m.id);
+        if (vis) ids = ids.filter((id) => vis.has(id));
+      }
     }
     if (scope === "selection") {
       const sel = selectedSetOf(m.id);

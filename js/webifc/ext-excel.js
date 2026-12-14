@@ -24,7 +24,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 import { rowKey, parseRowKey } from "./ext-store.js";
 import { projectInfoRows, appendContactsSheet } from "./coo-excel-info.js";

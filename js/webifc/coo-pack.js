@@ -22,7 +22,7 @@
 
 import { FRAG_FORMAT_VERSION } from "./ifc-convert.js";
 
-export const PACK_VIEW_BUILD = 1;
+export const PACK_VIEW_BUILD = 3; // 3: Insights Custom setups from manifest.insightSetups (ctx.insightSetups, read-only); 2: clash zones from manifest.clashZones (ctx.zones, read-only); 1: first version
 const MSG_REQ = "liteaeco-pack-request";
 const MSG_FILE = "liteaeco-pack-file";
 
@@ -113,6 +113,15 @@ export async function packCtxFromFile(file, opts = {}) {
     await say(t("packSomeDamaged", "Some models in this pack are damaged and were skipped:") + "\n" + missing.join("\n"));
   }
 
+  // clash zones of the project (read-only here); older packs have none
+  const zones = Array.isArray(m.clashZones) && typeof L.normZone === "function"
+    ? m.clashZones.slice(0, 100).map((z) => z && L.normZone(z, z.id)).filter(Boolean)
+    : [];
+  // Insights Custom setups of the project (P20, read-only here); older packs have none
+  const insightSetups = Array.isArray(m.insightSetups) && typeof L.normInsightSetup === "function"
+    ? m.insightSetups.slice(0, 200).map((s) => s && L.normInsightSetup(s, s.id)).filter(Boolean)
+    : [];
+
   const off = m.projectOffset && typeof m.projectOffset === "object"
     ? { x: Number(m.projectOffset.x) || 0, y: Number(m.projectOffset.y) || 0, z: Number(m.projectOffset.z) || 0 } : null;
   const project = m.project || {};
@@ -140,6 +149,8 @@ export async function packCtxFromFile(file, opts = {}) {
     isAdmin: false,
     canUpload: () => Promise.resolve(false),
     poses,
+    zones,
+    insightSetups,
 
     /* journal: the note(s) of the packed version, authors already removed */
     journalFor(fileName) {

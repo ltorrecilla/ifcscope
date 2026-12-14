@@ -7,7 +7,7 @@
 // dates, description, snapshot, context banner, conversation with
 // photo attachments. Both mount this factory, so a new field or a
 // fix is written once. Placement differences are options:
-//   - actions: { goTo, resnap, markerMove, markerGoto, markerDel }
+//   - actions: { goTo, resnap, markup, markerMove, markerGoto, markerDel }
 //     any missing action hides its button (the section drawer has no
 //     3D handles: it hands off with "Open in 3D" instead)
 //   - onOpen3d: shown when provided (section placement)
@@ -22,7 +22,7 @@ import {
   BCF_STATUSES, BCF_TYPES, BCF_PRIORITIES, BCF_STAGES, BCF_DISCIPLINES, t, fmt,
 } from "./coo-bcf-shared.js";
 
-export const BCF_DETAIL_BUILD = 7; // v7: viewer theme toggles preserve discipline menus; v6: fields may shrink (no sideways scroll), contacts shown "Name - Company"; v5: v5: Federation row (admins reassign, everyone sees it); v4: v4: running issue number above the title; v3: a re-render keeps the field being edited (focus, text, caret), the reply text and the scroll position; v2: no 3D-engine import
+export const BCF_DETAIL_BUILD = 9; // v9: "Update screenshot" is "Update image" (the dock then opens the markup editor); v8: "Mark up" / "Edit markup" button when the placement passes a markup action (viewer only); v7: viewer theme toggles preserve discipline menus; v6: fields may shrink (no sideways scroll), contacts shown "Name - Company"; v5: v5: Federation row (admins reassign, everyone sees it); v4: v4: running issue number above the title; v3: a re-render keeps the field being edited (focus, text, caret), the reply text and the scroll position; v2: no 3D-engine import
 
 export function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -205,7 +205,7 @@ export function contextBanner(core, guid) {
 
 // ------------------------------------------------------------
 // factory. host: element that receives the detail markup.
-// options.actions: { goTo(guid), resnap(guid), markerMove(guid),
+// options.actions: { goTo(guid), resnap(guid), markup(guid), markerMove(guid),
 //   markerGoto(guid), markerDel(guid) } - each optional
 // options.onOpen3d(guid): when set, an "Open in 3D" button shows
 // options.dense: tighter paddings for the dock (default true)
@@ -298,7 +298,12 @@ export function createTopicDetail(core, host, options = {}) {
           ? `<button data-open3d class="flex-1 px-2 py-1 rounded border border-blue-300 text-blue-700 hover:bg-blue-50 text-[10px] font-semibold">${esc(t("issOpen3d", "Open in 3D"))}</button>`
           : ""}
         ${can("goTo") ? `<button data-goto class="flex-1 px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-[10px] font-semibold">${esc(t("issGoTo", "Go to viewpoint"))}</button>` : ""}
-        ${can("resnap") ? `<button data-resnap class="flex-1 px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-[10px] font-semibold">${esc(t("issResnap", "Update screenshot"))}</button>` : ""}
+        ${can("resnap") ? `<button data-resnap class="flex-1 px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-[10px] font-semibold" title="${esc(t("issResnapTip", "New screenshot of the current view, then mark it up"))}">${esc(t("issResnap", "Update image"))}</button>` : ""}
+        ${can("markup") && snap && (typeof core.canWrite !== "function" || core.canWrite())
+          ? (core.markupOf?.(tp.guid)
+            ? `<button data-markup class="flex-1 px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-[10px] font-semibold" title="${esc(t("issMarkupEditTip", "Change the drawing. The clean screenshot is kept in this browser."))}">${esc(t("issMarkupEdit", "Edit markup"))}</button>`
+            : `<button data-markup class="flex-1 px-2 py-1 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-[10px] font-semibold" title="${esc(t("issMarkupStartTip", "Draw on the screenshot"))}">${esc(t("issMarkupStart", "Mark up"))}</button>`)
+          : ""}
       </div>
       ${fieldRow(esc(t("issStatus", "Status")), `<select data-e="status" class="w-full bg-white px-2 py-1 border border-slate-200 rounded">
         ${BCF_STATUSES.map((s) => `<option ${s === tp.status ? "selected" : ""}>${s}</option>`).join("")}</select>`)}
@@ -376,6 +381,7 @@ export function createTopicDetail(core, host, options = {}) {
     if (e.target.closest("[data-open3d]")) { options.onOpen3d?.(guid); return; }
     if (e.target.closest("[data-goto]") || e.target.closest("[data-snap]")) { actions.goTo?.(guid); return; }
     if (e.target.closest("[data-resnap]")) { actions.resnap?.(guid); return; }
+    if (e.target.closest("[data-markup]")) { actions.markup?.(guid); return; }
     if (e.target.closest("[data-send]")) {
       const input = $("[data-reply]");
       if (input?.value.trim() || pendingImage) {

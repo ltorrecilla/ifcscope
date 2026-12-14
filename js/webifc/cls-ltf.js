@@ -17,6 +17,13 @@
 //   tolerance (mm)         <-> [data-tol] input (mm)
 //   excludedClasses        <-> excludedCls set
 //   skipClassPairs         <-> [data-skipcls] checkbox
+//   excludedNames          <-> [data-exclnames] terms (cls-names.js);
+//                              absent in older files = none
+//   selfClash              <-> [data-selfcls] switch (clash within one
+//                              model); on = every loaded federation
+//                              model ticked against itself (the matrix
+//                              diagonal); absent = off. Self pairs are
+//                              never stored as discipline pairs.
 //
 // Shared disciplines: several models may carry the same discipline
 // (campus: one ARC per building). Same-discipline file pairs
@@ -30,6 +37,7 @@
 // ==========================================
 
 import { pairKeyOf, splitPairKey } from "./cls-store.js";
+import { parseNameTerms } from "./cls-names.js";
 
 const base = (p) => String(p || "").split("/").pop();
 const disc = (t) => String(t || "").toUpperCase();
@@ -88,7 +96,7 @@ function combos(dmap, a, b) {
 /**
  * .ltf clash block -> panel preset.
  * Returns { toleranceMm, pairKeys, disciplinePairs, excludedClasses,
- *           skipClassPairs, notes }. Never throws.
+ *           excludedNames, skipClassPairs, notes }. Never throws.
  */
 export function presetFromLtf(clash, ltfModels, available) {
   const out = {
@@ -96,7 +104,9 @@ export function presetFromLtf(clash, ltfModels, available) {
     pairKeys: [],
     disciplinePairs: 0,
     excludedClasses: [],
+    excludedNames: [],
     skipClassPairs: false,
+    selfClash: false,
     notes: [],
   };
   for (const f of basenameCollisions(ltfModels)) {
@@ -108,6 +118,12 @@ export function presetFromLtf(clash, ltfModels, available) {
   out.excludedClasses = Array.isArray(clash.excludedClasses)
     ? clash.excludedClasses.map((c) => String(c).toUpperCase()).filter(Boolean)
     : [];
+  // name / type terms (excluded names plan E5); an .ltf written before
+  // them has none, like a missing excludedClasses list
+  out.excludedNames = Array.isArray(clash.excludedNames) ? parseNameTerms(clash.excludedNames) : [];
+  // clash within one model (self-clash S6): the diagonal of every loaded
+  // federation model; an .ltf written before it has it off
+  out.selfClash = clash.selfClash === true;
   const dmap = ltfDisciplineMap(ltfModels, available);
   const seen = new Set();
   for (const p of Array.isArray(clash.pairs) ? clash.pairs : []) {
@@ -124,12 +140,20 @@ export function presetFromLtf(clash, ltfModels, available) {
         " is not supported by the engine run; the global " + out.toleranceMm + " mm applies");
     }
   }
+  if (out.selfClash) {
+    const fed = new Set((ltfModels || []).map((m) => base(m?.path)).filter(Boolean));
+    for (const n of [...new Set(available || [])].sort()) {
+      if (!fed.has(n)) continue;
+      const pk = pairKeyOf(n, n);
+      if (!seen.has(pk)) { seen.add(pk); out.pairKeys.push(pk); }
+    }
+  }
   return out;
 }
 
 /**
  * Panel state -> .ltf clash block.
- * ui: { toleranceMm, pairKeys, excludedClasses, skipClassPairs }
+ * ui: { toleranceMm, pairKeys, excludedClasses, excludedNames, skipClassPairs, selfClash }
  * available: loaded file names; prevClash: the .ltf clash block on disk.
  * Returns { clash, noDiscipline[], sameDiscipline[], partial[{a,b,ticked,total}],
  *           kept, skippedPairs[] (all reasons, for older callers) }.
@@ -142,6 +166,7 @@ export function clashBlockFromUi(ui, ltfModels, available, prevClash) {
   const groups = new Map();   // "A|B" -> [a, b]
   for (const pk of ticked) {
     const { a, b } = splitPairKey(pk);
+    if (a === b) continue; // a model against itself: carried by selfClash
     const da = fileDisc.get(a), db = fileDisc.get(b);
     if (!da || !db) { noDiscipline.push(a + " x " + b); continue; }
     if (da === db) { sameDiscipline.push(a + " x " + b); continue; }
@@ -183,7 +208,9 @@ export function clashBlockFromUi(ui, ltfModels, available, prevClash) {
       tolerance: Number.isFinite(tol) && tol > 0 ? tol : 10,
       pairs,
       excludedClasses: (ui?.excludedClasses || []).map((c) => String(c).toUpperCase()).filter(Boolean),
+      excludedNames: parseNameTerms(ui?.excludedNames || []),
       skipClassPairs: !!ui?.skipClassPairs,
+      selfClash: ui?.selfClash === true,
     },
     noDiscipline, sameDiscipline, partial, kept,
     skippedPairs: [...noDiscipline, ...sameDiscipline, ...partial.map((p) => p.a + " x " + p.b)],

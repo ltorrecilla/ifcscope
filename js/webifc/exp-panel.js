@@ -5,23 +5,28 @@
 // Right: how (format, split, grouping, axes, units, colours, naming).
 // Footer: live estimate, filename preview, progress, Cancel / Export.
 //
-// IFC tab: a subset of the ORIGINAL IFC (ifc-extract.js), one file per
-// model. Right column swaps to content options + destination (project
-// folder in CDE mode). Blocked, with the reason in the footer, when a
-// model has no IFC source (.frag) or "Visible only" covers a non-active
-// model (the viewer tracks visibility for the active model only).
+// IFC tab: a subset of the ORIGINAL IFC (ifc-extract.js). Two or more
+// models: "One merged file" (default, ifc-merge-run.js, P19) or one file
+// per model. Moved models are written where the viewer shows them.
+// Right column swaps to files + Optimize, content options + destination
+// (project folder in CDE mode). Blocked, with the reason in the footer,
+// when a model has no IFC source (.frag), "Visible only" covers a
+// non-active model (the viewer tracks visibility for the active model
+// only), schemas differ, or a scaled model is exported on its own.
 //
 // Wiring: main.js sets window.__openExportPanel = openExportPanel (done by
 // this module on import). The toolbar button calls it.
 // Styling follows the DXF wizard vocabulary (.dxf-*) under an .exp-* prefix.
 // ============================================================
 
-import { listModels, listStoreys, listClasses, resolveScope } from "./exp-collect.js";
+import { listModels, listStoreys, listClasses, resolveScope, viewOf } from "./exp-collect.js";
 import { runExport } from "./exp-engine.js";
 import { FORMATS } from "./exp-writers.js";
 import { runIfcExport, ifcExportName } from "./ifc-extract.js";
+import { runMergedIfcExport } from "./ifc-merge-run.js";
+import { planMerge, mergeExportName, poseScaleOf } from "./ifc-merge-plan.js";
 
-export const EXP_PANEL_BUILD = 4; // 4: scoped export theme; 3: IFC tab (subset of the original IFC)
+export const EXP_PANEL_BUILD = 6; // 6: Visible only for every model, spaces warning (P19 R2); 5: IFC one merged file + Optimize (P19); 4: scoped export theme; 3: IFC tab
 
 // tabs: the mesh writers + the IFC subset (not a mesh writer)
 const TABS = {
@@ -37,6 +42,8 @@ const DEFAULTS = {
   // IFC tab
   ifcProps: true, ifcMaterials: true, ifcTypes: true, ifcHosts: false, ifcKeepGuids: true,
   ifcDest: "download",
+  ifcMerge: "merged", // "merged" | "split" (two or more models)
+  ifcOptimize: "none", // "none" | "low" | "medium" | "high" (merged file)
 };
 
 const S = {
@@ -157,9 +164,22 @@ function renderScope() {
     <div class="exp-section-title">${esc(tt("expScope", "Scope"))}</div>
     ${radio("all", esc(tt("expWholeModel", "Whole model")))}
     ${radio("visible", esc(tt("expVisibleOnly", "Visible only")), esc(tt("expVisibleHint", "isolate · filters · hidden")))}
+    ${spacesHiddenWarning()}
     ${radio("selection", esc(tt("expSelection", "Current selection")), esc(sel.length ? tt("expNElements", "{n} element(s)", { n: sel.length }) : tt("expNothingSelected", "nothing selected")), !sel.length)}
     ${radio("storeys", esc(tt("expStoreys", "Storeys…")), S.scope === "storeys" && S.storeyKeys.length ? esc(tt("expNPicked", "{n} picked", { n: S.storeyKeys.length })) : "")}
   </div>`;
+}
+
+// Visible only follows the screen: spaces hidden in the viewer (the
+// default) are left out. Say so, so nobody wonders where the rooms went
+// (D65).
+function spacesHiddenWarning() {
+  if (S.scope !== "visible") return "";
+  const n = S.models
+    .filter((m) => S.modelIds.includes(m.id))
+    .reduce((sum, m) => sum + (viewOf(m.id)?.spacesHidden || 0), 0);
+  if (!n) return "";
+  return `<div class="exp-warn exp-sub">${esc(tt("expSpacesHiddenWarn", "{n} spaces are hidden in the viewer and will be left out. Show them in the classifier (IfcSpace) to include them.", { n }))}</div>`;
 }
 
 function renderStoreys() {
@@ -224,7 +244,7 @@ function renderFormat() {
       glb: tt("expHintGlb", "Compact binary glTF. Colours, transparency, named groups. Blender, Unity, Unreal, web viewers."),
       obj: tt("expHintObj", "Text mesh + .mtl colours. Named groups. Universally readable, larger files."),
       stl: tt("expHintStl", "Triangles only. No colours, no names. CAD / printing / mesh tools."),
-      ifc: tt("expHintIfc", "Subset of the original IFC. Placement, properties, types and materials kept. One file per model."),
+      ifc: tt("expHintIfc", "Subset of the original IFC. Placement, properties, types and materials kept. One merged file or one file per model."),
     }[S.opts.format] || "")}</div>
   </div>`;
 }
@@ -266,6 +286,70 @@ function ifcDest() {
   return S.opts.ifcDest === "project" ? "project" : "download";
 }
 
+// Merged export applies when the IFC tab has two or more models chosen.
+function ifcMerged() {
+  return S.modelIds.length > 1 && S.opts.ifcMerge !== "split";
+}
+// chosen models as merge jobs: schema (viewer list) and pose (Positioning)
+function mergeJobs() {
+  const listed = new Map((window.__cooModels?.list?.() || []).map((m) => [m.id, m]));
+  return S.models.filter((m) => S.modelIds.includes(m.id)).map((m) => ({
+    modelId: m.id, fileName: m.fileName, schema: listed.get(m.id)?.schema || "",
+    pose: window.__cooPose?.frame?.(m.id)?.pose || null,
+  }));
+}
+// -> { parent, error } for the current choice (parent null when not merged)
+function mergePlan() {
+  if (!ifcMerged()) return { parent: null, error: null };
+  try {
+    const active = S.models.find((m) => m.active)?.id;
+    return { parent: planMerge(mergeJobs(), active).parent, error: null };
+  } catch (err) {
+    return { parent: null, error: err.message };
+  }
+}
+
+function renderIfcFiles() {
+  if (S.modelIds.length < 2) return "";
+  const merged = ifcMerged();
+  const radio = (v, label) => `
+    <label class="exp-check exp-row">
+      <input type="radio" name="exp-ifc-merge" data-opt="ifcMerge" value="${v}" ${(merged ? "merged" : "split") === v ? "checked" : ""}>
+      <span>${label}</span>
+    </label>`;
+  const plan = merged ? mergePlan() : null;
+  const levels = [
+    ["none", tt("expOptimizeNone", "None")],
+    ["low", tt("expOptimizeLow", "Low")],
+    ["medium", tt("expOptimizeMedium", "Medium")],
+    ["high", tt("expOptimizeHigh", "High")],
+  ];
+  const hint = {
+    none: tt("expOptimizeHintNone", "Models merged as they are."),
+    low: tt("expOptimizeHintLow", "Renumbers entities, compacts the text, merges repeated colours and resources."),
+    medium: tt("expOptimizeHintMedium", "Low, plus merges repeated geometry. Shapes stay the same."),
+    high: tt("expOptimizeHintHigh", "Medium, plus removes colours and other presentation data, merges matching storeys."),
+  }[S.opts.ifcOptimize] || "";
+  const sub = merged ? `
+    <div class="exp-sub">
+      ${plan?.parent ? `<div class="exp-row exp-muted"><span class="exp-ellipsis" title="${esc(plan.parent.fileName)}">${esc(tt("expMergeMain", "Main model: {file}", { file: plan.parent.fileName }))}</span></div>` : ""}
+      <label class="exp-field">
+        <span>${esc(tt("expOptimize", "Optimize"))}</span>
+        <select data-opt="ifcOptimize">
+          ${levels.map(([v, l]) => `<option value="${v}" ${S.opts.ifcOptimize === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+        </select>
+      </label>
+      <div class="exp-hint">${esc(hint)}</div>
+    </div>` : "";
+  return `
+  <div class="exp-section">
+    <div class="exp-section-title">${esc(tt("expFiles", "Files"))}</div>
+    ${radio("merged", esc(tt("expMergedFile", "One merged file")))}
+    ${sub}
+    ${radio("split", esc(tt("expFilePerModel", "One file per model")))}
+  </div>`;
+}
+
 function renderIfcOptions() {
   const chk = (key, label, hint = "") => `
     <label class="exp-check exp-row">
@@ -285,10 +369,10 @@ function renderIfcOptions() {
   <div class="exp-section">
     <div class="exp-section-title">${esc(tt("expDestination", "Destination"))}</div>
     ${radio("download", esc(tt("expDownload", "Download")))}
-    ${radio("project", esc(tt("expProjectFolder", "Project folder")), esc(ro ? tt("expViewOnly", "view-only access") : tt("expNextToSource", "next to the source model")), ro)}
+    ${radio("project", esc(tt("expProjectFolder", "Project folder")), esc(ro ? tt("expViewOnly", "view-only access") : ifcMerged() ? tt("expNextToMain", "next to the main model") : tt("expNextToSource", "next to the source model")), ro)}
   </div>`;
   }
-  return `
+  return `${renderIfcFiles()}
   <div class="exp-section">
     <div class="exp-section-title">${esc(tt("expContent", "Content"))}</div>
     ${chk("ifcProps", esc(tt("expIfcProps", "Properties and quantities")))}
@@ -310,9 +394,10 @@ function ifcBlock() {
   if (noSource.length) {
     return tt("expNoIfcSource", "No IFC source for {list} (loaded from .frag).", { list: noSource.map((m) => m.fileName).join(", ") });
   }
-  if (S.scope === "visible" && chosen.some((m) => !m.active)) {
-    return tt("expVisibleActiveOnly", "Visible only works on the active model. Untick the other models.");
-  }
+  if (ifcMerged()) return mergePlan().error;
+  // one file per model: scaling needs the merge worker
+  const scaled = mergeJobs().find((j) => Math.abs(poseScaleOf(j) - 1) > 1e-9);
+  if (scaled) return tt("expScaledNeedsMerge", "{file} is scaled in the viewer. Export it inside a merged file, or set its scale back to 1.", { file: scaled.fileName });
   return null;
 }
 
@@ -323,7 +408,11 @@ function renderFooter() {
   const first = S.models.find((m) => S.modelIds.includes(m.id));
   let fname = "";
   let nFiles = 0;
-  if (f.ifc) {
+  if (f.ifc && ifcMerged()) {
+    const parent = mergePlan().parent;
+    fname = parent ? mergeExportName(parent.fileName) : "";
+    nFiles = e && e.models ? 1 : 0;
+  } else if (f.ifc) {
     fname = first ? ifcExportName(first.fileName, cfg()) : "";
     if (e && e.models > 1) fname += " " + tt("expNMore", "+ {n} more", { n: e.models - 1 });
     nFiles = e ? e.models : 0;
@@ -459,7 +548,7 @@ async function startExport() {
   S.token = { cancelled: false };
   S.progress = { pct: 0, text: tt("expStarting", "Starting…") };
   renderFooter();
-  const run = fmt().ifc ? runIfcExport : runExport;
+  const run = fmt().ifc ? (ifcMerged() ? runMergedIfcExport : runIfcExport) : runExport;
   try {
     await run(cfg(), {
       token: S.token,

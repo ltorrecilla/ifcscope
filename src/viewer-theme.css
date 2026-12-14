@@ -48,6 +48,9 @@
     color: var(--viewer-ui-selected);
   }
   html.ifc-viewer-app.dark #app-sidebar .tab-btn.active { box-shadow: inset 3px 0 0 var(--viewer-ui-accent); }
+  html.ifc-viewer-app.dark #app-sidebar .nav-group { border-top-color: var(--viewer-ui-border); }
+  html.ifc-viewer-app.dark #app-sidebar .nav-group-first { border-top: 0; }
+  html.ifc-viewer-app.dark #app-sidebar .nav-group-label { color: var(--viewer-ui-muted); }
   html.ifc-viewer-app.dark #sidebar-toggle { color: var(--viewer-ui-secondary); background: var(--viewer-ui-surface); }
   html.ifc-viewer-app.dark #sidebar-toggle:hover { color: var(--viewer-ui-text); background: var(--viewer-ui-hover); }
 
@@ -69,6 +72,10 @@
   html.ifc-viewer-app .theme-toggle > * { pointer-events: none; }
 
   html.ifc-viewer-app.dark #top-intro-section { background: var(--viewer-ui-canvas); }
+  /* The site footer is moved out of <body> into the Load view, so css/theme.css
+     `body > footer` rules no longer reach it. */
+  html.ifc-viewer-app.dark #app-footer { background: var(--viewer-ui-canvas); border-color: var(--viewer-ui-border); color: var(--viewer-ui-muted); }
+  html.ifc-viewer-app.dark #app-footer :is(.text-slate-500, .text-slate-600) { color: var(--viewer-ui-muted); }
   html.ifc-viewer-app.dark #top-intro-section :is(.bg-white, .bg-slate-50, .bg-slate-50\/50, .bg-slate-50\/40) {
     background-color: var(--viewer-ui-surface);
   }
@@ -177,7 +184,7 @@
     --viewer-measure-total-bg: rgba(23, 23, 23, .96);
   }
   html.ifc-viewer-app.dark :is(#prop-popup, #classifier-popup, #settings-popup, #tree-inspector-section,
-    .viewer-controls, .viewer-gizmo-cluster, #viewer-context-menu, [data-viewer-theme].fixed) {
+    .viewer-controls, .viewer-gizmo-cluster, #viewer-context-menu, .section-handle-menu, [data-viewer-theme].fixed) {
     background-color: var(--viewer-ui-surface);
     border-color: var(--viewer-ui-border);
   }
@@ -230,9 +237,9 @@
   html.ifc-viewer-app.dark [data-viewer-theme] :is(.viewer-btn, .viewer-gizmo-btn, .settings-tabs,
     .settings-select, .classifier-tabs, .classifier-color-palette, .classifier-model-tag-select,
     .tree-type, .tree-mode-btn) { background-color: var(--viewer-ui-surface); }
-  html.ifc-viewer-app.dark [data-viewer-theme] :is(.viewer-btn, .viewer-gizmo-btn):hover:not(:disabled) { background-color: var(--viewer-ui-hover); color: var(--viewer-ui-text); }
+  html.ifc-viewer-app.dark [data-viewer-theme] :is(.viewer-btn, .viewer-gizmo-btn):hover:where(:not(:disabled)) { background-color: var(--viewer-ui-hover); color: var(--viewer-ui-text); }
   html.ifc-viewer-app.dark [data-viewer-theme] :is(.viewer-btn.active, .viewer-btn[active]) {
-    background: var(--viewer-ui-selection); color: var(--viewer-ui-selected); border-color: #3b82f6;
+    background: var(--viewer-tool-selected-bg, var(--viewer-ui-selection)); color: var(--viewer-tool-selected-fg, var(--viewer-ui-selected)); border-color: #3b82f6;
   }
   html.ifc-viewer-app.dark [data-viewer-theme] .viewer-menu-panel,
   html.ifc-viewer-app.dark [data-viewer-theme] .viewer-menu-panel::after { background: var(--viewer-ui-surface); }
@@ -259,9 +266,9 @@
     background: var(--viewer-ui-surface); color: var(--viewer-ui-secondary); border-color: var(--viewer-ui-border);
   }
   html.ifc-viewer-app.dark .tablet-sheet-header { border-color: var(--viewer-ui-border); }
-  html.ifc-viewer-app.dark :is(.tablet-toolbar-button, .tablet-action):hover:not(:disabled) { background: var(--viewer-ui-hover); }
+  html.ifc-viewer-app.dark :is(.tablet-toolbar-button, .tablet-action):hover:where(:not(:disabled)) { background: var(--viewer-ui-hover); }
   html.ifc-viewer-app.dark :is(.tablet-toolbar-button, .tablet-action)[aria-pressed="true"] {
-    background: var(--viewer-ui-selection); color: var(--viewer-ui-selected); border-color: #3b82f6;
+    background: var(--viewer-tool-selected-bg); color: var(--viewer-tool-selected-fg); border-color: #3b82f6;
   }
   html.ifc-viewer-app.dark .tablet-close { color: var(--viewer-ui-selected); }
   html.ifc-viewer-app.dark .tablet-tool-hint { background: #1c2d46; border-color: #3b82f6; color: #bfdbfe; }
@@ -378,7 +385,7 @@
   }
   html.ifc-viewer-app.dark :is(#issuesSection, #clashSection, #relSection) { background: #171717; }
   /* Match the existing fixed-panel selector's ID specificity. */
-  html.ifc-viewer-app.dark :is(#coo-diff-dialog, [data-viewer-coordination-theme].fixed.inset-0) { background: rgba(0, 0, 0, .55); }
+  html.ifc-viewer-app.dark [data-viewer-coordination-theme].fixed.inset-0 { background: rgba(0, 0, 0, .55); }
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] :is(.bg-slate-300\/60, .bg-slate-400) { background-color: #525252; }
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] .border-slate-50 { border-color: #404040; }
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] :is(.bg-slate-700, .bg-slate-800) { background-color: #2563eb; }
@@ -407,7 +414,7 @@
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] .hover\:text-slate-600:hover:not(:disabled) { color: #d4d4d4; }
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] :is(.hover\:border-slate-200, .hover\:border-slate-400):hover:not(:disabled) { border-color: #a3a3a3; }
   html.ifc-viewer-app.dark [data-viewer-coordination-theme] :is(.hover\:border-blue-200, .focus\:border-blue-300, .focus\:border-blue-400):is(:hover, :focus):not(:disabled) { border-color: #60a5fa; }
-  html.ifc-viewer-app.dark :is(#issuesSection, #clashSection, #relSection, #coo-bcf-dock, #cls-nav-dock, #coo-pos-dock, #coo-diff-dialog) :is(button, input, select, textarea):disabled {
+  html.ifc-viewer-app.dark :is(#issuesSection, #clashSection, #relSection, #coo-bcf-dock, #cls-nav-dock, #coo-pos-dock, #compareSection) :is(button, input, select, textarea):disabled {
     background-color: #404040;
     color: #d4d4d4;
     border-color: #525252;
@@ -428,7 +435,7 @@
     html.ifc-viewer-app :is(#cls-nav-dock, #coo-pos-dock) { max-width: calc(100vw - var(--app-sidebar-w, 72px)); min-width: 0; overflow-y: auto; }
     html.ifc-viewer-app #cls-nav-dock > .shrink-0 { flex-shrink: 0; }
     html.ifc-viewer-app #coo-bcf-dock { max-width: calc(100vw - var(--app-sidebar-w, 72px)); min-width: 0; }
-    html.ifc-viewer-app #coo-diff-dialog > div > .flex { flex-wrap: wrap; }
+    html.ifc-viewer-app #compareSection .cmp-panel > .flex { flex-wrap: wrap; }
   }
   @media (max-width: 600px) {
     html.ifc-viewer-app #relSection .grid-cols-\[110px_minmax\(0\,1fr\)\] { grid-template-columns: minmax(0, 1fr); }

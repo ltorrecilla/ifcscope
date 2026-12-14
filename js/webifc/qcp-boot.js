@@ -16,6 +16,7 @@
 //           editActive, issuesOnly, editWarnShown. Dock: explorerDocked,
 //           outlinerOn.
 // Listens:  qcp-engine-ready, qcp-selection, coo-active-model,
+//           qcp-audit-style-changed (repaint, P12b),
 //           viewer-mode-changed, languageLoaded, document click and keydown,
 //           window pointer events (dock resize); one MutationObserver on the
 //           three built-in sections. All for the page lifetime.
@@ -23,9 +24,13 @@
 //           federated read-only table.
 
 import { QcpAudit } from './qcp-audit.js';
+import { matchingKeys, evidenceKey } from './qcp-evidence.js';
 import { setScrollLock, enterAuditLayout, hideAppSections, isVisible } from './viewer-layout.js';
 
-export const QCP_BOOT_BUILD = 1; // v1: moved out of the page, no behaviour change
+export const QCP_BOOT_BUILD = 10; // v10: close button next to the search box while the explorer is docked (#qcp-dock-close); v9: a load next to other models keeps the explorer's 3D bridge on its parsed model; without text it follows the active model (P22 A3); v8: the explorer dock claims the shared bottom slot (window.__bottomDock, P9 C2); v7: save reports new values (P21 N4); v6: Import Excel (P21 N3); v5: Add property button (P21 N1); v4: federated checks start after the scope scan; findings keyed by model
+// v3: rule results, findings filter, per-file rules removal, properties findings
+// v2: rules picker rejects safely, 3D bridge bound to the parsed model
+// v1: moved out of the page, no behaviour change
 
 const $ = (id) => document.getElementById(id);
 // UI text: window.t from common.js (current language, English fallback)
@@ -55,20 +60,50 @@ export function initQcpBoot({ log }) {
 
   // ---- 3D engine hook (main.js dispatches after Fragments loads) ----
   // window.dispatchEvent(new CustomEvent('qcp-engine-ready',{detail:{components,world,THREE,OBC,OBF,model}}))
+  // A load NEXT TO other models (coordination queue, P22 Add models) must
+  // not move the 3D bridge of an explorer that already parsed a model: it
+  // stays on the model of its text, found by file name (P22 A3). Only an
+  // explorer without text, or whose model is gone, takes the loaded model.
   window.addEventListener('qcp-engine-ready', async (e) => {
     try {
-      audit.attachViewer(e.detail || {});
-      if (e.detail && e.detail.model) { audit.setFragmentsModel(e.detail.model); await audit.buildViewerBridge(); }
+      const detail = e.detail || {};
+      if (audit.model && detail.model) {
+        audit.attachViewer({ ...detail, model: null });
+        if (!(await bindAuditViewer())) { audit.setFragmentsModel(detail.model); await audit.buildViewerBridge(); }
+      } else {
+        audit.attachViewer(detail);
+        if (detail.model) { audit.setFragmentsModel(detail.model); await audit.buildViewerBridge(); }
+        else if (audit.model) await bindAuditViewer();
+      }
       renderQcpModelsLabel();
     } catch (err) { console.warn('[qcp] viewer attach failed', err); }
   });
+
+  // Bind the 3D bridge to the fragments model whose IFC text the audit parsed.
+  // Results then paint and select in that model only, whichever model is
+  // active later. Unknown model (no registry entry yet): stays unbound.
+  async function bindAuditViewer() {
+    const reg = window.__cooModels;
+    if (!audit.viewer || !reg?.list || !reg?.raw) return false;
+    const entries = reg.list();
+    const f = window.__pendingIfcFile;
+    const entry = (f && audit.fileName === f.name && entries.find((m) => reg.raw(m.id)?.file === f))
+      || entries.find((m) => m.fileName === audit.fileName);
+    const model = entry && reg.raw(entry.id)?.model;
+    if (!model) return false;
+    audit.setFragmentsModel(model);
+    return audit.buildViewerBridge();
+  }
+
+  // ---- paint style (main.js Settings: see-through vs solid colours) ----
+  window.addEventListener('qcp-audit-style-changed', () => audit.repaint3D());
 
   // ---- 3D viewer -> explorer row sync ----
   // main.js should dispatch on selection:
   //   window.dispatchEvent(new CustomEvent('qcp-selection',{detail:{localIds: state.selectedExpressIDs}}))
   window.addEventListener('qcp-selection', (e) => {
     const ids = e.detail && (e.detail.localIds || e.detail.ids);
-    if (ids) audit.onExternalSelect(Array.isArray(ids) ? ids : [ids]);
+    if (ids) audit.onExternalSelect(Array.isArray(ids) ? ids : [ids], e.detail.modelId || null);
   });
 
   // ---- model scope (multi-select, mirrors the External Data panel) ----
@@ -253,6 +288,8 @@ export function initQcpBoot({ log }) {
     } finally {
       $('dashboard-loader') && $('dashboard-loader').classList.replace('flex', 'hidden');
     }
+    // checks run per model in the background; surfaces update when merged
+    if (audit.ruleSet) audit.refreshFederated().catch((err) => console.warn('[qcp] federated check failed', err));
     // class dropdown = union across the scope
     const classes = audit.getClasses();
     const sel = $('tbClassSelect');
@@ -280,6 +317,13 @@ export function initQcpBoot({ log }) {
     if (audit.model && f && audit.fileName !== f.name) {
       audit.model = null; // discard old text model (memory + correctness)
     }
+    // no parsed text: the bridge follows the active model, the one the
+    // explorer parses next (a queue's last load no longer keeps it, P22 A3)
+    const m = e.detail?.model;
+    if (!audit.model && m && audit.viewer && audit.viewer.model !== m) {
+      audit.setFragmentsModel(m);
+      audit.buildViewerBridge().catch((err) => console.warn('[qcp] bridge rebind failed', err));
+    }
     renderQcpModelsLabel();
   });
 
@@ -290,6 +334,7 @@ export function initQcpBoot({ log }) {
     if (!f) return !!audit.model;
     log('Parsing IFC structure: ' + f.name + '…');
     await audit.loadIfcText(await f.text(), f.name);
+    await bindAuditViewer();
     log('Parse complete.', 'success');
     renderQcpModelsLabel();
     // explorer tools that don't need a rules file
@@ -338,6 +383,7 @@ export function initQcpBoot({ log }) {
     setScrollLock(true);
     const qs = $('quality-report-section'); qs.style.display = 'none'; qs.classList.add('hidden'); qs.classList.remove('flex');
     const tb = $('compact-toolbar'); tb.classList.remove('hidden'); tb.classList.add('flex'); tb.style.display = 'flex';
+    $('qcp-dock-close')?.classList.add('hidden'); // full page: no dock close button
     const ed = $('editorSection'); ed.classList.remove('hidden', 'qcp-dock'); ed.classList.add('flex'); ed.style.display = 'flex';
     appNavs.forEach((id) => $(id) && $(id).classList.remove('active'));
     $('nav-quality') && $('nav-quality').classList.remove('active');
@@ -415,6 +461,8 @@ export function initQcpBoot({ log }) {
     const w = $('tbPsetWrapper'); if (w && !w.contains(e.target)) $('tbPsetMenu').classList.add('hidden');
     const em = $('exportMenuOptions'); const eb = $('btnExportMenu');
     if (em && eb && !eb.parentElement.contains(e.target)) em.classList.add('hidden');
+    const ab = $('btnAddProperty');
+    if (ab && !ab.parentElement.contains(e.target)) closeAddProperty();
   });
 
   // ---- class select ----
@@ -426,19 +474,169 @@ export function initQcpBoot({ log }) {
   });
 
   // ---- rules ----
+  // A rejected file leaves the loaded rules and results unchanged (the audit
+  // only commits a validated rule set). The overlay always closes, the reason
+  // is shown, and the input is cleared so the same file can be chosen again.
   $('rulesInput') && $('rulesInput').addEventListener('change', async (e) => {
-    const f = e.target.files && e.target.files[0]; if (!f) return;
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
     if (!(await ensureParsed())) return;
     $('dashboard-loader') && $('dashboard-loader').classList.replace('hidden', 'flex');
-    await audit.loadRulesFile(f);
-    $('dashboard-loader') && $('dashboard-loader').classList.replace('flex', 'hidden');
+    try {
+      await audit.loadRulesFile(f);
+    } catch (err) {
+      log(i18n('qcpStRulesFailed', 'Rules load failed: {msg}', { msg: err.message }), 'error');
+      qcpAcknowledge(err.message, i18n('qcpRulesRejectedTitle', 'Rules file not loaded'), i18n('qcpOk', 'OK'));
+      return;
+    } finally {
+      $('dashboard-loader') && $('dashboard-loader').classList.replace('flex', 'hidden');
+    }
     const enable = (id) => { if ($(id)) $(id).disabled = false; };
     ['btnRunGlobalInspection', 'btnToggleRules', 'btnToggleQCheck', 'btnExportMenu', 'btnClearFilters', 'btnToggleEdit'].forEach(enable);
-    if ($('tbRulesText')) $('tbRulesText').textContent = audit.ruleSet ? audit.ruleSet.format : i18n('tbRules', 'Rules');
-    if ($('editor-rules-status')) $('editor-rules-status').classList.remove('hidden');
-    if (audit.ruleSet && audit.ruleSet.qcheckRules.length && $('editor-qcheck-status')) $('editor-qcheck-status').classList.remove('hidden');
+    syncRulesUi();
     const c = $('tbClassSelect').value; if (c) { audit.showClass(c, currentPsets()); showTable(); }
   });
+
+  // Rules button label and status badges follow the loaded rules.
+  function syncRulesUi() {
+    const rs = audit.ruleSet;
+    if ($('tbRulesText')) $('tbRulesText').textContent = rs ? rs.format : i18n('tbLoadRules', 'Load Rules');
+    if ($('editor-rules-status')) $('editor-rules-status').classList.toggle('hidden', !rs);
+    // legacy rows or a versioned companion both count as QCheck rules
+    const hasQcheck = !!(rs && (rs.qcheckRules?.length || rs.companion));
+    if ($('editor-qcheck-status')) $('editor-qcheck-status').classList.toggle('hidden', !hasQcheck);
+  }
+
+  // ---- Quality Report rule rows (rendered by qcp-dashboard ruleResultsHtml) ----
+  // Class chip: open the explorer on that class, filtered to the rule.
+  // Select / Isolate: the rule's failing objects in 3D. x: remove one rules file.
+  $('quality-report-section') && $('quality-report-section').addEventListener('click', (e) => {
+    const clear = e.target.closest('[data-rules-clear]');
+    if (clear) { audit.clearRules(clear.dataset.rulesClear); syncRulesUi(); applyFindingsFilter(); return; }
+    const row = e.target.closest('[data-rule-key]');
+    if (!row) return;
+    const cls = e.target.closest('[data-rule-class]');
+    const act = e.target.closest('[data-rule-act]');
+    if (cls) showRuleInExplorer(row.dataset.ruleKey, cls.dataset.ruleClass);
+    else if (act) audit.showRuleIn3D(row.dataset.ruleKey, act.dataset.ruleAct).catch((err) => console.warn('[qcp] rule 3D action failed', err));
+  });
+
+  async function showRuleInExplorer(ruleKey, className) {
+    await showExplorer();
+    const sel = $('tbClassSelect');
+    if (sel) sel.value = className;
+    buildPsetMenu(className);
+    await audit.showClass(className, currentPsets());
+    showTable();
+    findingsSel = { sources: [], severities: [], ruleKeys: [ruleKey] };
+    applyFindingsFilter();
+  }
+
+  // ---- Findings filter (explorer toolbar) ----
+  // Rows limited to objects with findings of the ticked sources, severities
+  // and rules. Nothing ticked = no filter. Lives until cleared or replaced.
+  let findingsSel = { sources: [], severities: [], ruleKeys: [] };
+  let findingsMenu = null;
+  const findingsActive = () => !!(findingsSel.sources.length || findingsSel.severities.length || findingsSel.ruleKeys.length);
+  function applyFindingsFilter() {
+    const ev = audit.evidence;
+    // rules that no longer exist (new rules file) drop out of the filter
+    if (ev) findingsSel.ruleKeys = findingsSel.ruleKeys.filter((k) => ev.rules.some((r) => r.key === k));
+    const active = findingsActive() && !!ev;
+    const ids = active ? matchingKeys(ev, findingsSel) : null;
+    audit.table.setEvidenceFilter(ids, active ? 'findings' : '');
+    const btn = $('btnFindings');
+    if (btn) {
+      btn.disabled = !(ev && ev.rules.length);
+      paintToggle(btn, active);
+    }
+    if ($('tbFindingsText')) $('tbFindingsText').textContent = active
+      ? i18n('qcpFindingsCount', 'Findings ({n})', { n: ids.size })
+      : i18n('tbFindings', 'Findings');
+  }
+  window.addEventListener('qcp-evidence-changed', () => {
+    applyFindingsFilter();
+    if (findingsMenu) { closeFindingsMenu(); }
+  });
+  // Findings menu position (Q1, 2026-11-30): below the button when it fits,
+  // otherwise on the side with more room, never taller than that room, so the
+  // actions at its bottom stay reachable on short windows (it scrolls inside).
+  function findingsMenuPlacement(btnRect, contentHeight, viewportHeight) {
+    const GAP = 4, EDGE = 8, CAP = 384; // CAP = the menu's max-h-96
+    const below = viewportHeight - btnRect.bottom - GAP - EDGE;
+    const above = btnRect.top - GAP - EDGE;
+    const wanted = Math.min(contentHeight, CAP);
+    if (wanted <= below || below >= above) {
+      return { top: btnRect.bottom + GAP, maxHeight: Math.max(0, Math.min(CAP, below)) };
+    }
+    const maxHeight = Math.min(CAP, above);
+    return { top: btnRect.top - GAP - Math.min(wanted, maxHeight), maxHeight };
+  }
+  function closeFindingsMenu() {
+    if (!findingsMenu) return;
+    findingsMenu.remove();
+    findingsMenu = null;
+    document.removeEventListener('mousedown', closeFindingsMenu._outside);
+  }
+  function openFindingsMenu() {
+    if (findingsMenu) { closeFindingsMenu(); return; }
+    const ev = audit.evidence;
+    const btn = $('btnFindings');
+    if (!ev || !btn) return;
+    const menu = document.createElement('div');
+    menu.dataset.viewerTheme = '';
+    menu.dataset.viewerDataTheme = '';
+    menu.className = 'fixed z-[300] w-80 max-h-96 overflow-y-auto scrollbar-thin bg-white border border-slate-300 rounded-md shadow-xl p-1.5 text-xs flex flex-col gap-0.5';
+    const head = (text) => { const h = document.createElement('div'); h.className = 'px-1.5 pt-1.5 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400'; h.textContent = text; menu.appendChild(h); };
+    const box = (group, value, label) => {
+      const row = document.createElement('label');
+      row.className = 'flex items-center gap-2 px-1.5 py-1 hover:bg-slate-50 rounded cursor-pointer';
+      const input = document.createElement('input');
+      input.type = 'checkbox'; input.className = 'accent-blue-600 shrink-0';
+      input.checked = findingsSel[group].includes(value);
+      input.addEventListener('change', () => {
+        const set = new Set(findingsSel[group]);
+        if (input.checked) set.add(value); else set.delete(value);
+        findingsSel = { ...findingsSel, [group]: [...set] };
+        applyFindingsFilter();
+      });
+      const span = document.createElement('span'); span.className = 'truncate'; span.textContent = label; span.title = label;
+      row.appendChild(input); row.appendChild(span); menu.appendChild(row);
+    };
+    const counts = (pred) => new Set(ev.findings.filter(pred).map((f) => evidenceKey(f.modelId, f.expressId))).size;
+    head(i18n('qcpFindingsSource', 'Source'));
+    box('sources', 'ids', 'IDS (' + counts((f) => f.source === 'ids') + ')');
+    box('sources', 'qcheck', 'QCheck (' + counts((f) => f.source === 'qcheck') + ')');
+    head(i18n('qcpFindingsSeverity', 'Severity'));
+    for (const [sev, key, fb] of [['error', 'qcpSeverityError', 'Error'], ['warning', 'qcpSeverityWarning', 'Warning'], ['info', 'qcpSeverityInfo', 'Info']])
+      box('severities', sev, i18n(key, fb) + ' (' + counts((f) => f.severity === sev) + ')');
+    head(i18n('qcpFindingsRules', 'Rules'));
+    for (const rule of ev.rules.filter((r) => r.elementCount))
+      box('ruleKeys', rule.key, (rule.source === 'ids' ? 'IDS · ' : 'QCheck · ') + rule.label + ' (' + rule.elementCount + ')');
+    const actions = document.createElement('div');
+    actions.className = 'flex flex-wrap gap-1 border-t border-slate-100 mt-1 pt-1.5 px-1';
+    const action = (label, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'px-2 py-1 rounded border border-slate-300 hover:border-accent hover:text-accent'; b.textContent = label; b.addEventListener('click', fn); actions.appendChild(b); };
+    action(i18n('qcpFindingsIsolate', 'Isolate in 3D'), () => { audit.viewer?.isolateGroups(audit.filterGroups(findingsSel)); });
+    action(i18n('qcpFindingsShowAll', 'Show all in 3D'), () => { audit.viewer?.showAllModels(); });
+    action(i18n('qcpFindingsClear', 'Clear'), () => { findingsSel = { sources: [], severities: [], ruleKeys: [] }; applyFindingsFilter(); closeFindingsMenu(); });
+    menu.appendChild(actions);
+    document.body.appendChild(menu);
+    const rect = btn.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+    const place = findingsMenuPlacement(rect, menu.scrollHeight, window.innerHeight);
+    menu.style.top = place.top + 'px';
+    menu.style.maxHeight = place.maxHeight + 'px';
+    findingsMenu = menu;
+    closeFindingsMenu._outside = (e) => { if (!menu.contains(e.target) && !btn.contains(e.target)) closeFindingsMenu(); };
+    setTimeout(() => document.addEventListener('mousedown', closeFindingsMenu._outside), 0);
+  }
+  $('btnFindings') && $('btnFindings').addEventListener('click', (e) => { e.stopPropagation(); openFindingsMenu(); });
+
+  // Findings in the properties panel of the selected element.
+  import('./qcp-infopanel.js')
+    .then((m) => m.initQcpInfoPanel(audit))
+    .catch((err) => console.warn('[qcp] findings panel unavailable', err));
 
   $('btnRunGlobalInspection') && $('btnRunGlobalInspection').addEventListener('click', () => {
     $('dashboard-loader') && $('dashboard-loader').classList.replace('hidden', 'flex');
@@ -466,6 +664,8 @@ export function initQcpBoot({ log }) {
   $('global-search') && $('global-search').addEventListener('input', (e) => audit.table.setSearch(e.target.value));
   $('btnClearFilters') && $('btnClearFilters').addEventListener('click', () => {
     audit.table.clearFilters();
+    findingsSel = { sources: [], severities: [], ruleKeys: [] };
+    applyFindingsFilter();
     if ($('global-search')) $('global-search').value = '';
     if (issuesOnly) { issuesOnly = false; audit.table.setFilterIssuesOnly(false); paintToggle($('btnFilterIssues'), false); }
   });
@@ -501,7 +701,7 @@ export function initQcpBoot({ log }) {
         '<div role="dialog" aria-modal="true" aria-labelledby="qcp-modal-title" class="w-[min(92vw,420px)] bg-white rounded-xl shadow-2xl border border-slate-200 p-5">' +
         '<div class="flex items-start gap-3">' +
         '<div class="shrink-0 mt-0.5 w-9 h-9 rounded-full bg-amber-50 flex items-center justify-center"><i data-lucide="alert-triangle" class="w-5 h-5 text-amber-500"></i></div>' +
-        '<div class="flex-1 min-w-0"><h3 id="qcp-modal-title" class="text-sm font-semibold text-slate-800"></h3><p id="qcp-modal-msg" class="mt-1 text-[13px] leading-relaxed text-slate-600"></p></div>' +
+        '<div class="flex-1 min-w-0"><h3 id="qcp-modal-title" class="text-sm font-semibold text-slate-800"></h3><p id="qcp-modal-msg" class="mt-1 text-[13px] leading-relaxed text-slate-600 whitespace-pre-line"></p></div>' +
         '</div>' +
         '<div class="mt-5 flex justify-end"><button id="qcp-modal-ok" class="px-4 py-2 rounded-lg bg-accent text-white text-sm font-medium hover:opacity-90 transition">' + btnLabel + '</button></div>' +
         '</div>';
@@ -539,11 +739,109 @@ export function initQcpBoot({ log }) {
     const ic = $('iconToggleEditWrapper'), tx = $('textToggleEdit');
     if (ic) ic.innerHTML = `<i data-lucide="${editActive ? 'lock-open' : 'lock'}" class="w-4 h-4 mr-1.5 ${editActive ? 'text-accent' : 'text-slate-400'}"></i>`;
     if (tx) tx.textContent = editActive ? i18n('tbEditing', 'Editing') : i18n('tbEdit', 'Edit');
+    if ($('btnAddProperty')) $('btnAddProperty').disabled = !editActive;
+    if ($('btnImportExcel')) $('btnImportExcel').disabled = !editActive;
+    if (!editActive) closeAddProperty();
     if (window.lucide) window.lucide.createIcons();
     if (editActive && !editWarnShown) {
       editWarnShown = true;
       qcpAcknowledge('Table edits are not reflected in the 3D viewer. Save the audited IFC and load it again to see the changes in 3D.', 'Edit mode enabled');
     }
+  });
+
+  // ---- P21: Add property (new column in the current class, edit mode only) ----
+  const ADD_PROBLEMS = {
+    'no-class': ['tbAddPropertyNoClass', 'Pick an IFC class first.'],
+    federated: ['tbAddPropertyFederated', 'Several models are shown, so the table is read-only.'],
+    names: ['tbAddPropertyNames', 'Enter a property set and a property name.'],
+    attributes: ['tbAddPropertyAttributes', 'Attributes are fixed by the IFC schema. Use a property set.'],
+    set: ['tbAddPropertyLockedSet', 'This property set is protected (quantities and similar sets).'],
+    name: ['tbAddPropertyLockedName', 'This property name is protected (geometry, levels and similar names).'],
+    exists: ['tbAddPropertyExists', 'This column is already in the table.'],
+  };
+  function addPropertyMsg(text) {
+    const m = $('addPropertyMsg'); if (!m) return;
+    m.textContent = text || ''; m.classList.toggle('hidden', !text);
+  }
+  function closeAddProperty() {
+    const menu = $('addPropertyMenu'); if (menu) menu.classList.add('hidden');
+    addPropertyMsg('');
+  }
+  function openAddProperty() {
+    const menu = $('addPropertyMenu'); if (!menu) return;
+    const cols = audit.table?.state?.columns || [];
+    const sets = [...new Set(cols.filter((c) => c.includes(':::')).map((c) => c.split(':::')[0]))]
+      .filter((p) => p !== 'Attributes').sort((a, b) => a.localeCompare(b));
+    const list = $('addPropertySetList');
+    if (list) list.innerHTML = sets.map((p) => `<option value="${p.replace(/"/g, '&quot;')}"></option>`).join('');
+    addPropertyMsg('');
+    menu.classList.remove('hidden');
+    setTimeout(() => $('addPropertySet')?.focus(), 0);
+  }
+  function submitAddProperty() {
+    const pset = $('addPropertySet')?.value || '', name = $('addPropertyName')?.value || '';
+    const res = audit.table ? audit.table.addColumn(pset, name) : { problem: 'no-class' };
+    if (res.problem) { addPropertyMsg(i18n(...(ADD_PROBLEMS[res.problem] || ['tbAddPropertyNames', res.problem]))); return; }
+    $('addPropertyName').value = '';
+    closeAddProperty();
+    log(i18n('tbAddPropertyDone', 'New column {key}. It is written when you save.', { key: res.key.replace(':::', '.') }), 'info');
+  }
+  $('btnAddProperty') && $('btnAddProperty').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if ($('addPropertyMenu').classList.contains('hidden')) openAddProperty(); else closeAddProperty();
+  });
+  $('addPropertyOk') && $('addPropertyOk').addEventListener('click', submitAddProperty);
+  $('addPropertyCancel') && $('addPropertyCancel').addEventListener('click', closeAddProperty);
+  $('addPropertyMenu') && $('addPropertyMenu').addEventListener('keydown', (e) => {
+    e.stopPropagation(); // typing never reaches the table or viewer shortcuts
+    if (e.key === 'Enter') { e.preventDefault(); submitAddProperty(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeAddProperty(); }
+  });
+
+  // ---- P21 N3: Import Excel (values land in the table as one undo step) ----
+  const LOCK_REASON = {
+    attributes: ['tbImportLockAttributes', 'attributes'], set: ['tbImportLockSet', 'protected set'],
+    name: ['tbImportLockName', 'protected name'],
+  };
+  function importReportText(r, applied, cls) {
+    const out = [i18n('tbImportFound', 'Rows found in {cls}: {matched} of {elements}.', { matched: r.matched, elements: r.elements, cls })];
+    out.push(applied
+      ? i18n('tbImportApplied', 'Values set: {values} on {changed} elements. New columns: {cols}. Undo reverts the import.', { values: applied, changed: r.changedElements, cols: r.newColumns })
+      : i18n('tbImportNothing', 'No value differs from the table.'));
+    if (r.otherClass) out.push(i18n('tbImportOtherClass', 'Rows of another class: {n}. Pick that class and import again.', { n: r.otherClass }));
+    if (r.notFound.length) out.push(i18n('tbImportNotFound', 'Rows not in this model: {n}.', { n: r.notFound.length }));
+    if (r.duplicate.length) out.push(i18n('tbImportDuplicate', 'Rows skipped, Global ID used twice and no Element ID: {n}.', { n: r.duplicate.length }));
+    if (r.noId) out.push(i18n('tbImportNoId', 'Rows skipped, no Global ID or Element ID: {n}.', { n: r.noId }));
+    if (r.lockedColumns.length) {
+      const list = r.lockedColumns.map((c) => `${c.pset}.${c.name} (${i18n(...(LOCK_REASON[c.reason] || ['tbImportLockSet', c.reason]))})`).join(', ');
+      out.push(i18n('tbImportLocked', 'Changed values in protected columns, not imported: {list}.', { list }));
+    }
+    if (r.skippedSheets.length) out.push(i18n('tbImportSkipped', 'Sheets without Global ID or Element ID: {list}.', { list: r.skippedSheets.join(', ') }));
+    return out.join('\n');
+  }
+  async function importExcel(file) {
+    const title = i18n('tbImportTitle', 'Import Excel');
+    const ok = i18n('qcpOk', 'OK');
+    try {
+      const XLSX = globalThis.XLSX;
+      const t = audit.table;
+      if (!XLSX) throw new Error(i18n('tbImportNoReader', 'The Excel reader is not loaded.'));
+      if (!t?.state?.className) throw new Error(i18n('tbAddPropertyNoClass', 'Pick an IFC class first.'));
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const plan = t.planImport(wb, XLSX);
+      if (!plan) throw new Error(i18n('tbAddPropertyFederated', 'Several models are shown, so the table is read-only.'));
+      const applied = t.applyImport(plan);
+      const text = importReportText(plan.report, applied, t.state.className);
+      log(`${file.name}: ${text.split('\n').slice(0, 2).join(' ')}`, applied ? 'info' : 'warn');
+      qcpAcknowledge(text, title, ok);
+    } catch (err) {
+      qcpAcknowledge(i18n('tbImportFailed', 'The file could not be read: {msg}', { msg: err?.message || String(err) }), title, ok);
+    }
+  }
+  $('btnImportExcel') && $('btnImportExcel').addEventListener('click', () => { if (editActive) $('importExcelInput')?.click(); });
+  $('importExcelInput') && $('importExcelInput').addEventListener('change', (e) => {
+    const f = e.target.files?.[0]; e.target.value = '';
+    if (f) importExcel(f);
   });
 
   $('btnFilterIssues') && $('btnFilterIssues').addEventListener('click', () => {
@@ -581,6 +879,15 @@ export function initQcpBoot({ log }) {
       a.href = url; a.download = `${base}_audited.ifc`;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
+      // P21 N4: new values the writer could not place (wrong value for the type, two sets with one name)
+      const added = audit.table?.lastAdditionReport;
+      if (added?.written) log(i18n('tbSaveAdded', 'New values written: {n}.', { n: added.written }), 'info');
+      if (added?.refused?.length) {
+        const list = added.refused.slice(0, 8).map((r) => `#${r.elementId ?? '?'} ${r.pset}.${r.name}`).join(', ');
+        const more = added.refused.length > 8 ? ' ...' : '';
+        qcpAcknowledge(i18n('tbSaveRefused', 'New values not written: {n} ({list}). Check the value fits the property type.', { n: added.refused.length, list: list + more }),
+          i18n('tbSaveRefusedTitle', 'Some new values were not saved'), i18n('qcpOk', 'OK'));
+      }
     } catch (err) {
       console.error('[qcp] save failed', err);
       alert('Save failed: ' + (err && err.message ? err.message : err));
@@ -590,10 +897,25 @@ export function initQcpBoot({ log }) {
   // ============ 3D VIEWER: DOCKED EXPLORER + HIGHLIGHT TOGGLE ============
   let explorerDocked = false;
   let outlinerOn = true;
+  // Dock state and the shared bottom slot (P9 C2): docking claims the slot,
+  // another panel's claim runs undockForOther, undocking releases it.
+  // Returns the claim: it settles once the previous panel has undocked.
+  function setExplorerDocked(on) {
+    explorerDocked = on;
+    $('qcp-btn-explorer-dock')?.classList.toggle('active', on);
+    if (on) return Promise.resolve(window.__bottomDock?.claim?.('explorer', undockForOther));
+    window.__bottomDock?.release?.('explorer');
+    return Promise.resolve();
+  }
+  function undockForOther() {
+    if (!explorerDocked) return;
+    setExplorerDocked(false);
+    if (viewerActive()) clearDock();
+  }
   window.addEventListener('viewer-mode-changed', () => {
     hideAuditViews();
     setScrollLock(false);
-    explorerDocked = false;
+    setExplorerDocked(false);
     $('editorSection')?.classList.remove('qcp-dock');
     $('qcp-btn-explorer-dock')?.removeAttribute('active');
   });
@@ -613,6 +935,7 @@ export function initQcpBoot({ log }) {
     const tb = $('compact-toolbar'), ed = $('editorSection');
     if (tb) { tb.classList.remove('hidden'); tb.classList.add('flex'); tb.style.display = 'flex'; }
     if (ed) { ed.classList.remove('hidden'); ed.classList.add('flex'); ed.style.display = 'flex'; ed.classList.add('qcp-dock'); }
+    $('qcp-dock-close')?.classList.remove('hidden'); // docked only, never on the full page
     renderQcpModelsLabel();
     await ensureExplorerClass();
     requestAnimationFrame(() => { audit.table.resize(); window.dispatchEvent(new Event('resize')); });
@@ -621,6 +944,7 @@ export function initQcpBoot({ log }) {
     const tb = $('compact-toolbar'), ed = $('editorSection');
     if (ed) { ed.classList.remove('qcp-dock'); ed.style.display = 'none'; ed.classList.add('hidden'); ed.classList.remove('flex'); }
     if (tb) { tb.style.display = 'none'; tb.classList.add('hidden'); tb.classList.remove('flex'); }
+    $('qcp-dock-close')?.classList.add('hidden');
     requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   }
 
@@ -641,10 +965,18 @@ export function initQcpBoot({ log }) {
     observed.forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ['class', 'style'] }));
   }
 
-  $('qcp-btn-explorer-dock') && $('qcp-btn-explorer-dock').addEventListener('click', () => {
-    explorerDocked = !explorerDocked;
-    $('qcp-btn-explorer-dock').classList.toggle('active', explorerDocked);
-    if (viewerActive()) { explorerDocked ? applyDock() : clearDock(); }
+  $('qcp-btn-explorer-dock') && $('qcp-btn-explorer-dock').addEventListener('click', async () => {
+    const on = !explorerDocked;
+    // the previous bottom panel undocks before this one takes the space
+    await setExplorerDocked(on);
+    if (viewerActive() && explorerDocked === on) { on ? applyDock() : clearDock(); }
+  });
+
+  // close button of the docked explorer: same as turning the dock button off
+  $('qcp-dock-close')?.addEventListener('click', () => {
+    if (!explorerDocked) return;
+    setExplorerDocked(false);
+    clearDock();
   });
 
   $('qcp-btn-outliner') && $('qcp-btn-outliner').addEventListener('click', () => {

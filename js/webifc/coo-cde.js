@@ -3,7 +3,7 @@
 // save as js/webifc/coo-cde.js
 // ------------------------------------------
 // Project-mode entry for the viewer. The hub
-// opens ifc-viewer-audit.html?project=<guid>&open=
+// opens ifcscope.html?project=<guid>&open=
 // <rel>, where <rel> is either a federation
 // (.ltf) or a single model (.ifc/.frag) inside
 // the linked project folder.
@@ -62,7 +62,7 @@
 
 import { packCtxFromFile, receivePackFile, installPackIntercept, ensureLtc } from "./coo-pack.js";
 
-export const CDE_VIEW_BUILD = 2;   // 2: coordination packs (.ltc), project-wide poses (ctx.poses), local-only IFC
+export const CDE_VIEW_BUILD = 5;   // 5: Insights Custom setups read with the poses (ctx.insightSetups); 4: clash zones read with the poses (ctx.zones); 3: project.geo logged with axes "ifc", read through cde.geoOffset (trust rule); 2: coordination packs (.ltc), project-wide poses (ctx.poses), local-only IFC
 const OVERLAY_ID = "coo-cde-overlay";
 
 function t(key, fallback) {
@@ -361,15 +361,26 @@ export async function initCdeViewer(opts = {}) {
 
   // ---- log state (trusted, from whoAmI): geo + known versions ----
   const logState = me.state || null;
-  const geo = (logState && logState.project && logState.project.geo && logState.project.geo.offset) || null;
+  // trusted project offset (IFC axes): untagged viewer-written ones are ignored
+  const geo = typeof cde.geoOffset === "function"
+    ? cde.geoOffset(logState)
+    : (logState && logState.project && logState.project.geo && logState.project.geo.offset) || null;
   const author = me.author || "device:unknown";
 
   // ---- project-wide model positions (model.pose, admins write) ----
   // The core reducer ignores this event type: js/liteaeco-ltc.js reduces it.
+  // Clash zones (clash.zone events, admins write) come from the same log
+  // read; js/webifc/cls-zone-share.js owns them after the open.
   let poses = {};
+  let zones = [];
+  let insightSetups = []; // P20: Insights Custom setups, js/webifc/ins-custom-store.js owns them after the open
   try {
     const L = await ensureLtc(win);
-    poses = L.reducePoses((await cde.readLog(handle)).events);
+    const events = (await cde.readLog(handle)).events;
+    poses = L.reducePoses(events);
+    // a stale cached liteaeco-ltc.js has no zone reducer: no zones, no error
+    if (typeof L.reduceZones === "function") zones = L.reduceZones(events);
+    if (typeof L.reduceInsightSetups === "function") insightSetups = L.reduceInsightSetups(events);
   } catch (e) {
     console.warn("[CDE] model positions not read; this browser's own positions apply", e);
   }
@@ -399,6 +410,8 @@ export async function initCdeViewer(opts = {}) {
     isAdmin: !!(base.level && base.level.reason === "admin"),
     canUpload: base.canUpload,
     poses,
+    zones,
+    insightSetups,
     toast(msg, kind, ms) { cdeToast(msg, kind, ms, doc); },
 
     /* Project-wide discipline of a model path: the log (model.discipline,
@@ -425,7 +438,8 @@ export async function initCdeViewer(opts = {}) {
       const off = { x: Math.round(Number(offset.x) || 0), y: Math.round(Number(offset.y) || 0), z: Math.round(Number(offset.z) || 0) };
       await ctx.appendEvents([{
         type: "project.geo", target: null,
-        payload: { offset: off, source: "derived", byModel: byModelPath || null },
+        // axes: the offset is IFC axes (Z up), metres (core build 27 trusts it)
+        payload: { offset: off, source: "derived", byModel: byModelPath || null, axes: "ifc" },
       }]);
       ctx.geo = off;
       return true;

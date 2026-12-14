@@ -35,11 +35,15 @@
 // ============================================================
 
 import { parseIfc, parseArgs } from "./qcp-ifctext.js";
-import { parseRulesFile } from "./qcp-rules.js";
+import { IdsSession, idsDiagnostic } from "./qcp-ids-session.js";
+import { CompanionSession } from "./qcp-companion-session.js";
+import { companionDiagnostic } from "./qcp-companion-result.js";
+import { parseRulesFile, rulesFormatLabel } from "./qcp-rules.js";
 import { QcpAuditTable } from "./qcp-audittable.js";
-import { runInspection, renderDashboard, fillQualityReport } from "./qcp-dashboard.js";
+import { runInspection, renderDashboard, fillQualityReport, mergeReports } from "./qcp-dashboard.js";
 import { runIntegrity, renderIntegrity } from "./qcp-integrity.js";
 import { QcpAuditViewer } from "./qcp-auditviewer.js";
+import { buildEvidence, matchingKeys, mergeEvidence, evidenceKey, companionBindingState } from "./qcp-evidence.js";
 
 // Mirror of coo-project PROJECT_INFO_LABELS (no cross-module import; the
 // window bridge is the only contract). Keep in sync.
@@ -77,9 +81,26 @@ export class QcpAudit {
       });
     }
 
+    this.idsSession = new IdsSession();
+    this.companionSession = new CompanionSession();
+    this.companionEvaluation = null;
+    this.rulesLoadRevision = 0;
+    this.idsRevision = 0;
+    this.idsEvaluation = null;
+    this.ifcSource = "";
     this.model = null; // parsed text model (qcp-ifctext)
     this.ruleSet = null; // normalized RuleSet (qcp-rules)
     this.lastReport = null; // dashboard report
+    this.evidence = null; // qcp-evidence index of lastReport, shared by every surface
+    this._companionPending = false; // a companion run is in progress
+    // ---- federated checking (P3b) ----
+    // _fed: { report, evidence, parts } merged from one run per scoped model;
+    // null until the run finished. _fedPainters: model id -> QcpAuditViewer
+    // colouring that model's failures. fedRevision drops stale runs.
+    this._fed = null;
+    this._fedPainters = new Map();
+    this._fedSessions = [];
+    this.fedRevision = 0;
     this.currentClass = null;
     this.fileName = ""; // IFC file name (for the dashboard board)
     this.fileSize = ""; // human-readable IFC file size (for the INFO sheet)
@@ -138,14 +159,18 @@ export class QcpAudit {
       const bytes = typeof Blob !== "undefined" ? new Blob([text]).size : (text ? text.length : 0);
       this.fileSize = this._formatBytes(bytes);
     } catch (e) { this.fileSize = ""; }
+    this.ifcSource = text;
     this.model = parseIfc(text);
     this._guidClass = null;
     this.table.setModel(this.model);
-    if (this.viewer) this.viewer.setModel(this.opts.viewer?.model || null);
+    // A new text model invalidates the old 3D binding; the page binds the
+    // matching fragments model next (qcp-boot bindAuditViewer).
+    if (this.viewer) { this.viewer.setModel(this.opts.viewer?.model || null); this.viewerBridgeReady = false; }
 
     const classes = this.getClasses();
     this.onClassesLoaded(classes);
     this.onStatus(`Parsed ${this.model.entities.size} entities, ${classes.length} classes.`, "success");
+    await this.refreshIds();
     return classes;
   }
 
@@ -155,10 +180,24 @@ export class QcpAudit {
   }
 
   async loadRulesFile(file) {
+    const loadRevision = ++this.rulesLoadRevision;
     this.onStatus(tt("qcpStLoadingRules", "Loading rules…"), "info");
     this.rulesFileName = file.name || "";
     try {
-      this.ruleSet = await parseRulesFile(file, { xlsx: this.opts.xlsx });
+      let candidate = await parseRulesFile(file, { xlsx: this.opts.xlsx });
+      if (loadRevision !== this.rulesLoadRevision) return null;
+      // each part of a pair remembers its file, so one part can be removed
+      if (candidate.idsBytes) { candidate.idsFileName = file.name || ""; candidate.idsFormat = candidate.companion ? "IDS" : candidate.format; }
+      if (candidate.companion) candidate.companionFileName = file.name || "";
+      // Independent files may arrive in either order; legacy inputs replace
+      // the pair. Binding verification remains a worker responsibility.
+      if (candidate.companion && !candidate.idsBytes && this.ruleSet?.idsBytes)
+        candidate = {...this.ruleSet, companion:candidate.companion, companionFileName:candidate.companionFileName};
+      else if (candidate.idsBytes && !candidate.companion && this.ruleSet?.companion)
+        candidate = {...candidate, companion:this.ruleSet.companion, companionFileName:this.ruleSet.companionFileName};
+      // a pair is labelled as a pair (IDS + QCheck version and revision)
+      if (candidate.companion) candidate = {...candidate, format: rulesFormatLabel(candidate)};
+      this.ruleSet = candidate;
     } catch (err) {
       this.onStatus(tt("qcpStRulesFailed", "Rules load failed: {msg}", { msg: err.message }), "error");
       throw err;
@@ -169,11 +208,82 @@ export class QcpAudit {
     });
     this.syncProjectInfo(this.ruleSet.projectInfo);
     this.onStatus(
-      tt("qcpStRulesLoaded", "Rules loaded ({format}): {classes} classes, {rules} rules, {qc} QCheck.", { format: this.ruleSet.format, classes: this.ruleSet.uniqueSpecsCount, rules: this.ruleSet.ruleCount, qc: this.ruleSet.qcheckRules.length }),
+      tt("qcpStRulesLoaded", "Rules loaded ({format}): {classes} specifications, {rules} rules, {qc} QCheck.", { format: this.ruleSet.format, classes: this.ruleSet.uniqueSpecsCount, rules: this.ruleSet.ruleCount, qc: this.ruleSet.qcheckRules.length }),
       "success",
     );
+    await this.refreshIds();
     if (this.model) this.runInspection();
+    if (this.federated) void this.refreshFederated();
     return this.ruleSet;
+  }
+
+  // Remove one part of a loaded IDS + QCheck pair ("ids" or "companion"),
+  // or everything ("all"). A legacy rules file is a single part.
+  clearRules(part = "all") {
+    const rs = this.ruleSet;
+    if (!rs) return null;
+    let next = null;
+    if (part === "ids" && rs.companion) {
+      next = { companion: rs.companion, companionFileName: rs.companionFileName, specifications: [], validationRules: {}, qcheckRules: [],
+        projectInfo: rs.projectInfo, projectTitle: rs.projectTitle, ruleCount: 0, uniqueSpecsCount: 0, uniqueReqsCount: 0 };
+    } else if (part === "companion" && rs.idsBytes) {
+      next = { ...rs, format: rs.idsFormat || "IDS XML" };
+      delete next.companion;
+      delete next.companionFileName;
+    }
+    if (next?.companion) next.format = rulesFormatLabel(next);
+    this.rulesLoadRevision++; // a slower file load must not resurrect the old set
+    this.ruleSet = next;
+    this.rulesFileName = next ? next.idsFileName || next.companionFileName || "" : "";
+    this.table.setRules(next, { rulesActive: this.rulesActive, qcheckActive: this.qcheckActive });
+    void this.refreshIds();
+    if (this.model) this.runInspection();
+    if (this.federated) void this.refreshFederated();
+    return next;
+  }
+
+  // Display state of the companion's binding to its IDS file (or null).
+  bindingState() {
+    return companionBindingState(this.ruleSet, this.companionEvaluation, this._companionPending);
+  }
+
+  // Identity of the audited model in evidence: registry id when bound, file name otherwise.
+  modelKey() {
+    return (this.viewer && this.viewer.registryId && this.viewer.registryId()) || this.fileName || "selected-model";
+  }
+
+  // Select or isolate the failing objects of one rule in the 3D viewer.
+  async showRuleIn3D(ruleKey, mode = "select") {
+    if (!this.viewer) return false;
+    const groups = this.groupTargets((f) => f.ruleKey === ruleKey);
+    return mode === "isolate" ? this.viewer.isolateGroups(groups) : this.viewer.selectGroup(this._preferredGroup(groups));
+  }
+
+  // Failing objects grouped per model: [{ modelId, targets }], for 3D.
+  groupTargets(match = () => true) {
+    const groups = new Map();
+    const seen = new Set();
+    for (const f of this.evidence?.findings || []) {
+      const key = evidenceKey(f.modelId, f.expressId);
+      if (!match(f) || seen.has(key)) continue;
+      seen.add(key);
+      if (!groups.has(f.modelId)) groups.set(f.modelId, []);
+      groups.get(f.modelId).push({ expressId: f.expressId, guid: f.guid, className: f.className });
+    }
+    return [...groups].map(([modelId, targets]) => ({ modelId, targets }));
+  }
+
+  // Groups of the objects passing a findings filter (see matchingKeys).
+  filterGroups(filter = {}) {
+    const keys = matchingKeys(this.evidence, filter);
+    return this.groupTargets((f) => keys.has(evidenceKey(f.modelId, f.expressId)));
+  }
+
+  // Host selection covers one model: the active one if it has targets, else
+  // the model with the most.
+  _preferredGroup(groups) {
+    const active = typeof window !== "undefined" ? window.__cooModels?.list?.().find((m) => m.active)?.id : null;
+    return groups.find((g) => g.modelId === active) || groups.slice().sort((a, b) => b.targets.length - a.targets.length)[0] || null;
   }
 
   // Push rules-file project metadata into the coo project (window bridge).
@@ -219,6 +329,7 @@ export class QcpAudit {
   setRuleSet(ruleSet) {
     this.ruleSet = ruleSet;
     this.table.setRules(ruleSet, { rulesActive: this.rulesActive, qcheckActive: this.qcheckActive });
+    void this.refreshIds();
     if (this.model) this.runInspection();
   }
 
@@ -289,10 +400,91 @@ export class QcpAudit {
   // a single entry returns the explorer to normal single-model mode.
   setFederationScope(entries) {
     const next = Array.isArray(entries) && entries.length > 1 ? entries : null;
+    const was = this.federated;
     this.fedScope = next;
     this._fedRowCache.clear(); // labels/scope changed: snapshots re-keyed
+    // any scope change invalidates the merged run (refreshFederated rebuilds it)
+    this.fedRevision++;
+    this._fedSessions.forEach((x) => x.dispose());
+    this._fedSessions = [];
+    this._fed = null;
+    this._clearFedPainters();
     if (!next) this.table._federated = false;
+    if (was && !next && this.model) this.runInspection(); // back to the single-model view and paint
     return this.federated;
+  }
+
+  // Federated checking: run IDS and QCheck on every scoped model, one after
+  // another, each on its own IFC text (uniqueness stays within one model).
+  // Merge the per-model evidence and reports; every finding keeps its model
+  // id. A model without a readable file is reported, never silently skipped.
+  async refreshFederated() {
+    const revision = ++this.fedRevision;
+    this._fedSessions.forEach((x) => x.dispose());
+    this._fedSessions = [];
+    this._fed = null;
+    this._clearFedPainters();
+    const ruleSet = this.ruleSet;
+    if (!this.federated || !ruleSet) return null;
+    const stale = () => revision !== this.fedRevision || ruleSet !== this.ruleSet || !this.federated;
+    const parts = [];
+    const scope = this.fedScope.slice();
+    for (let i = 0; i < scope.length; i++) {
+      const e = scope[i];
+      this.onStatus(tt("qcpStFedChecking", "Checking {label} ({i}/{n})…", { label: e.label, i: i + 1, n: scope.length }), "info");
+      if (!e.file) { parts.push({ modelId: e.id, label: e.label, missing: true }); continue; }
+      const text = await e.file.text();
+      if (stale()) return null;
+      const model = parseIfc(text);
+      const ids = ruleSet.specifications?.length ? new IdsSession() : null;
+      const companion = ruleSet.companion ? new CompanionSession() : null;
+      this._fedSessions = [ids, companion].filter(Boolean);
+      const [idsEvaluation, companionEvaluation] = await Promise.all([
+        ids ? ids.evaluate(ruleSet, text, model.meta?.schema || "IFC4") : null,
+        companion ? companion.evaluate(ruleSet.companion, text, ruleSet.idsBytes, e.id) : null,
+      ]);
+      if (stale()) return null;
+      const report = runInspection(model, ruleSet, { rulesActive: true, qcheckActive: true, idsEvaluation, companionEvaluation });
+      const evidence = buildEvidence(report, { ruleSet, modelId: e.id, classOf: (id) => model.entities.get(Number(id))?.type || "" });
+      parts.push({ modelId: e.id, label: e.label, report, evidence });
+    }
+    this._fedSessions = [];
+    this._fed = { report: mergeReports(parts), evidence: mergeEvidence(parts), parts };
+    if (this.model) this.runInspection();
+    else this._publish(this._fed.report, this._fed.evidence, null);
+    await this._paintFederated();
+    const missing = parts.filter((x) => x.missing).map((x) => x.label);
+    if (missing.length) this.onStatus(tt("qcpFedMissingFile", "Not checked, original file unavailable: {list}", { list: missing.join(", ") }), "warn");
+    return this._fed;
+  }
+
+  // Colour each scoped model with its own failures (one bridge per model).
+  async _paintFederated() {
+    this._clearFedPainters();
+    if (!this._fed || !this.viewer || typeof window === "undefined") return;
+    this.viewer.clear(); // the single-model paint gives way to the per-model paint
+    for (const part of this._fed.parts) {
+      const model = part.report && window.__cooModels?.raw?.(part.modelId)?.model;
+      if (!model) continue;
+      const painter = new QcpAuditViewer({ components: this.viewer.components, world: this.viewer.world, THREE: this.viewer.THREE, OBC: this.viewer.OBC, OBF: this.viewer.OBF, overlay: this.viewer.overlay });
+      painter.setModel(model);
+      painter.catColors = { ...this.viewer.catColors };
+      painter._highlightOn = this.viewer._highlightOn;
+      this._fedPainters.set(part.modelId, painter);
+      await painter.buildBridge();
+      const byToggle = (cat) => ({
+        ids: this.rulesActive ? cat.ids || [] : [],
+        qcError: this.qcheckActive ? cat.qcError || [] : [],
+        qcWarning: this.qcheckActive ? cat.qcWarning || [] : [],
+        qcInfo: this.qcheckActive ? cat.qcInfo || [] : [],
+      });
+      await painter.showFailing(part.report.failingGuids || {}, byToggle(part.report.failingByCategory || {}), byToggle(part.report.failingTargets || {}));
+    }
+  }
+
+  _clearFedPainters() {
+    for (const painter of this._fedPainters.values()) { try { painter.dispose(); } catch (e) { /* model gone */ } }
+    this._fedPainters.clear();
   }
 
   // Sequential scan pass: parse each scoped model ONCE to collect its
@@ -356,7 +548,7 @@ export class QcpAudit {
         this._fedRowCache.set(key, snap);
         if (!borrowed) model = null; // one parsed model in memory at a time
       }
-      parts.push({ label: e.label, rows: snap.rows, propKeys: snap.propKeys });
+      parts.push({ id: e.id, label: e.label, rows: snap.rows, propKeys: snap.propKeys });
     }
     this.table.loadFederated(className, parts);
     const total = parts.reduce((n, p) => n + p.rows.length, 0);
@@ -371,12 +563,14 @@ export class QcpAudit {
     this.rulesActive = !!bool;
     this.table.setRules(this.ruleSet, { rulesActive: this.rulesActive, qcheckActive: this.qcheckActive });
     if (this.model) this.runInspection();
+    if (this._fed) void this._paintFederated();
   }
 
   setQcheckActive(bool) {
     this.qcheckActive = !!bool;
     this.table.setRules(this.ruleSet, { rulesActive: this.rulesActive, qcheckActive: this.qcheckActive });
     if (this.model) this.runInspection();
+    if (this._fed) void this._paintFederated();
   }
 
   setEditable(bool) {
@@ -390,9 +584,11 @@ export class QcpAudit {
   // language; the report data itself is language-free
   redrawReport() {
     if (typeof document === "undefined") return;
-    if (this.lastReport && document.getElementById("qr-ids-bar")) {
-      fillQualityReport(this.lastReport, {
+    const shown = this.federated && this._fed ? this._fed.report : this.lastReport;
+    if (shown && document.getElementById("qr-ids-bar")) {
+      fillQualityReport(shown, {
         meta: this.model?.meta, ruleSet: this.ruleSet, fileName: this.fileName, rulesFileName: this.rulesFileName,
+        evidence: this.evidence, binding: this.bindingState(),
       });
     } else if (this.lastReport && this.dashboardMount) {
       renderDashboard(this.lastReport, this.dashboardMount, { onJumpToClass: (cls) => this.showClass(cls) });
@@ -412,25 +608,78 @@ export class QcpAudit {
   }
 
 
+  // Evaluate the exact current IFC snapshot in a disposable worker. Sequence
+  // ownership prevents a replaced file or an old edit from publishing results.
+  async refreshIds() {
+    const revision = ++this.idsRevision, model = this.model, ruleSet = this.ruleSet;
+    this.idsSession.dispose();
+    this.idsEvaluation = null;
+    this.companionSession.dispose();
+    this.companionEvaluation = null;
+    this.table.setCompanionEvaluation(null);
+    if (!model || (!ruleSet?.specifications?.length && !ruleSet?.companion)) { this.table.setIdsEvaluation(null); return; }
+    this.idsEvaluation = ruleSet.specifications?.length ? idsDiagnostic(ruleSet, "error", tt("qcpIdsPending", "IDS evaluation in progress.")) : null;
+    if (ruleSet.companion) this.companionEvaluation = companionDiagnostic(ruleSet.companion,"error",tt("qcpCompanionPending","Companion evaluation in progress."));
+    this._companionPending = !!ruleSet.companion;
+    this.table.setIdsEvaluation(this.idsEvaluation);
+    this.table.setCompanionEvaluation(this.companionEvaluation);
+    if (this.model) this.runInspection();
+    const text = this.table.isDirty() ? this.table.getModifiedIfc() : this.ifcSource;
+    const [result, companion] = await Promise.all([
+      ruleSet.specifications?.length ? this.idsSession.evaluate(ruleSet, text, model.meta?.schema || "IFC4") : null,
+      ruleSet.companion ? this.companionSession.evaluate(ruleSet.companion,text,ruleSet.idsBytes,this.modelKey()) : null
+    ]);
+    if (revision !== this.idsRevision || model !== this.model || ruleSet !== this.ruleSet) return;
+    this._companionPending = false;
+    this.idsEvaluation = result;
+    this.table.setIdsEvaluation(result);
+    this.companionEvaluation = companion;
+    this.table.setCompanionEvaluation(companion);
+    this.runInspection();
+  }
+
   // ---------------- inspection + 3D paint ----------------
   runInspection() {
     if (!this.model) return null;
     this.onStatus(tt("qcpStRunning", "Running inspection…"), "info");
     // The dashboard ALWAYS shows the complete analysis (both IDS and QCheck),
     // regardless of the table toggles — those only filter the coloring.
-    const report = runInspection(this.model, this.ruleSet, {
+    // Use the same edited IFC as the IDS worker; the original model remains
+    // the undo baseline and must not leak stale QCheck values into reports.
+    const inspectionModel = this.table?.isDirty() ? parseIfc(this.table.getModifiedIfc()) : this.model;
+    const report = runInspection(inspectionModel, this.ruleSet, {
       rulesActive: true,
       qcheckActive: true,
+      idsEvaluation: this.idsEvaluation,
+      companionEvaluation: this.companionEvaluation,
     });
     this.lastReport = report;
+    // one evidence index for report, table, properties, 3D and exports
+    const evidence = buildEvidence(report, {
+      ruleSet: this.ruleSet, modelId: this.modelKey(),
+      classOf: (id) => inspectionModel.entities.get(Number(id))?.type || "",
+    });
+    // federated scope: every surface shows the merged per-model run once it
+    // exists; until then the active model's own results (keyed by model)
+    if (this.federated && this._fed) this._publish(this._fed.report, this._fed.evidence, null);
+    else this._publish(report, evidence, this.federated ? null : report);
+    return report;
+  }
 
+  // Show one report and its evidence index on every surface. paintReport is
+  // the single-model report to colour in 3D (null: federated painters own 3D).
+  _publish(report, evidence, paintReport) {
+    this.evidence = evidence;
+    this.table.setEvidence(evidence);
     // Prefer the PoC static board (#quality-report-section) when present.
     if (typeof document !== "undefined" && document.getElementById("qr-ids-bar")) {
       fillQualityReport(report, {
-        meta: this.model.meta,
+        meta: this.model?.meta || {},
         ruleSet: this.ruleSet,
-        fileName: this.fileName,
+        fileName: report.federated ? tt("qcpFedModels", "{n} models", { n: report.models.length }) : this.fileName,
         rulesFileName: this.rulesFileName,
+        evidence: this.evidence,
+        binding: this.bindingState(),
       });
     } else if (this.dashboardMount) {
       renderDashboard(report, this.dashboardMount, {
@@ -438,11 +687,12 @@ export class QcpAudit {
       });
     }
     this.onReport(report);
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("qcp-evidence-changed", { detail: { evidence: this.evidence } }));
 
     // Rules-free model-integrity checks (project/building/storey names,
     // storey relation, names, type/material names, predefined types, proxies).
     try {
-      if (typeof document !== "undefined") {
+      if (typeof document !== "undefined" && this.model) {
         const intEl = document.getElementById("qc-integrity");
         if (intEl) renderIntegrity((this._lastIntegrity = runIntegrity(this.model)), intEl);
       }
@@ -451,28 +701,34 @@ export class QcpAudit {
     }
 
     // 3D coloring respects the table toggles (dashboard stays full).
-    this._paint3DFromReport(report);
+    if (paintReport) this._paint3DFromReport(paintReport);
 
     const total =
-      report.ids.mismatches + report.ids.missingValues + report.qcheck.errors;
+      report.ids.mismatches + report.ids.missingValues + report.qcheck.errors + report.qcheck.warnings + report.qcheck.infos;
     this.onStatus(
-      tt("qcpStDone", "Inspection done. IDS {ids}%, QCheck {qc}%, {n} issues.", { ids: report.ids.score, qc: report.qcheck.score, n: total }),
-      "success",
+      tt("qcpStDoneCoverage", "Inspection done. IDS {ids}, QCheck {qc}, {n} issues. {coverage}", {
+        ids: report.ids.score === null ? "N/A" : `${report.ids.score}%`,
+        qc: report.qcheck.score === null ? "N/A" : `${report.qcheck.score}%`, n: total,
+        coverage: (report.ids.active && !report.ids.coverage_complete) || (report.qcheck.active && !report.qcheck.coverage_complete)
+          ? tt("qcpCoveragePartial", "Incomplete coverage; this is not a compliance result.") : ""
+      }),
+      total || (report.ids.active && !report.ids.coverage_complete) || (report.qcheck.active && !report.qcheck.coverage_complete) ? "warn" : "success",
     );
-    return report;
   }
 
   // Paint the 3D model from the report, dropping categories whose toggle is off.
+  // Per-object targets are preferred; GlobalId buckets remain the fallback.
   _paint3DFromReport(report) {
     if (!this.viewer || !this.viewerBridgeReady) return;
-    const cat = (report && report.failingByCategory) || {};
-    const filtered = {
+    const byToggle = (cat) => ({
       ids: this.rulesActive ? cat.ids || [] : [],
       qcError: this.qcheckActive ? cat.qcError || [] : [],
       qcWarning: this.qcheckActive ? cat.qcWarning || [] : [],
       qcInfo: this.qcheckActive ? cat.qcInfo || [] : [],
-    };
-    this.viewer.showFailing(report.failingGuids || {}, filtered).catch((e) =>
+    });
+    const filtered = byToggle((report && report.failingByCategory) || {});
+    const targets = report && report.failingTargets ? byToggle(report.failingTargets) : null;
+    this.viewer.showFailing(report.failingGuids || {}, filtered, targets).catch((e) =>
       this.onStatus(tt("qcpStHighlightFailed", "3D highlight failed: {msg}", { msg: e.message }), "warn"),
     );
   }
@@ -484,20 +740,31 @@ export class QcpAudit {
     if (this.ruleSet) {
       this.table.setRules(this.ruleSet, { rulesActive: this.rulesActive, qcheckActive: this.qcheckActive });
     }
+    void this.refreshIds();
+    if (this.federated) void this.refreshFederated();
     return this.runInspection();
   }
 
   // ---------------- viewer control ----------------
   // Attach (or replace) the 3D viewer after the engine is ready. Lets the
   // shell construct QcpAudit early (table + dashboard) and turn on 3D once
-  // Fragments has loaded. Pass { components, world, THREE, OBC, OBF, model }.
-  attachViewer({ components, world, THREE, OBC, OBF, model = null, selectById = null } = {}) {
+  // Fragments has loaded. Pass { components, world, THREE, OBC, OBF, model }
+  // and, when the host has one, auditOverlay (see-through result fill, P12).
+  // The engine reports ready after EVERY model load: the same engine keeps
+  // the existing bridge, so its model binding and paint survive.
+  attachViewer({ components, world, THREE, OBC, OBF, model = null, selectById = null, auditOverlay = null } = {}) {
     if (!components) {
       this.onStatus("attachViewer: no components provided", "warn");
       return false;
     }
+    if (this.viewer && this.viewer.components === components && this.viewer.world === world) {
+      if (selectById) this.viewer.setSelectById(selectById);
+      if (auditOverlay) this.viewer.setOverlay(auditOverlay);
+      if (model) { this.viewer.setModel(model); this.viewerBridgeReady = false; }
+      return true;
+    }
     try {
-      this.viewer = new QcpAuditViewer({ components, world, model, THREE, OBC, OBF, selectById });
+      this.viewer = new QcpAuditViewer({ components, world, model, THREE, OBC, OBF, selectById, overlay: auditOverlay });
       this.viewerBridgeReady = false;
       if (model) this.viewer.setModel(model);
       return true;
@@ -529,14 +796,25 @@ export class QcpAudit {
 
   setSeverityColors(colors) {
     if (this.viewer) this.viewer.setSeverityColors(colors);
+    for (const painter of this._fedPainters.values()) painter.setSeverityColors(colors);
   }
 
   setHighlight3D(on) {
-    if (this.viewer) this.viewer.setHighlightEnabled(on);
+    if (this.viewer && !this._fed) this.viewer.setHighlightEnabled(on);
+    else if (this.viewer) this.viewer._highlightOn = !!on;
+    for (const painter of this._fedPainters.values()) painter.setHighlightEnabled(on);
   }
 
   setOutliner(on) {
     if (this.viewer) this.viewer.setOutlinerEnabled(on);
+  }
+
+  // Paint style changed on the host (see-through vs solid, P12b): redraw the
+  // current results with whichever path the overlay bridge now allows.
+  // Federated: only the per-model painters show results.
+  repaint3D() {
+    if (this.viewer && !this._fed) void this.viewer.repaint();
+    for (const painter of this._fedPainters.values()) void painter.repaint();
   }
 
   isViewerReady() {
@@ -570,8 +848,13 @@ export class QcpAudit {
 
   // 3D viewer -> explorer sync: highlight the selected element's row(s) and
   // scroll to them (switching to their class if needed). Does NOT hide rows.
-  async onExternalSelect(localIds) {
+  // modelId: registry id of the selection's model. A selection in another
+  // model than the one bound to the explorer is not mapped: its local ids
+  // would point at unrelated rows.
+  async onExternalSelect(localIds, modelId = null) {
     if (!this.viewer || !this.table) return;
+    const boundId = modelId && this.viewer.registryId ? this.viewer.registryId() : null;
+    if (boundId && modelId !== boundId) localIds = [];
     if (!Array.isArray(localIds) || localIds.length === 0) {
       // clearing the 3D selection clears highlight AND checkboxes
       if (typeof this.table.clearExternalSelection === "function") this.table.clearExternalSelection();
@@ -662,6 +945,14 @@ export class QcpAudit {
   }
   _emitDirty() {
     this.onDirtyChange(this.table.isDirty());
+    if (this.idsSession && this.model && (this.ruleSet?.specifications?.length || this.ruleSet?.companion)) {
+      this.idsRevision++;
+      this.idsEvaluation = idsDiagnostic(this.ruleSet, "error", tt("qcpIdsPending", "IDS evaluation in progress."));
+      if (!this.idsDirtyScheduled) {
+        this.idsDirtyScheduled = true;
+        queueMicrotask(() => { this.idsDirtyScheduled = false; void this.refreshIds(); });
+      }
+    }
   }
 
   // ---------------- export ----------------
@@ -842,6 +1133,19 @@ export class QcpAudit {
 
     XLSX.utils.book_append_sheet(wb, ws, className.substring(0, 31));
 
+    // --- Findings sheet: every finding of the exported rows, one per line ---
+    const exported = new Set(data.map((r) => evidenceKey(r._modelId ?? this.evidence?.modelId, r._elementId)));
+    const findings = (this.evidence?.findings || []).filter((f) => exported.has(evidenceKey(f.modelId, f.expressId)));
+    if (findings.length) {
+      const head = ["Model", "Source", "Rule", "Severity", "Status", "IFC Class", "Global ID", "Express ID", "Target", "Message", "Observed"];
+      const body = findings.map((f) => [f.modelLabel || f.modelId || this.fileName, f.source === "ids" ? "IDS" : "QCheck", f.ruleLabel, f.severity, f.status, f.className,
+        f.guid || "", f.expressId, f.target === "_globalId" ? "" : String(f.target).replace(":::", " / "), f.message, f.observed ?? ""]);
+      const wsF = XLSX.utils.aoa_to_sheet([head, ...body]);
+      wsF["!cols"] = [{ wch: 26 }, { wch: 8 }, { wch: 30 }, { wch: 9 }, { wch: 14 }, { wch: 22 }, { wch: 24 }, { wch: 10 }, { wch: 34 }, { wch: 60 }, { wch: 20 }];
+      this._applyHeaderStyle(XLSX, wsF, { s: { r: 0, c: 0 }, e: { r: 0, c: head.length - 1 } }, true);
+      XLSX.utils.book_append_sheet(wb, wsF, "Findings");
+    }
+
     const outName = `${yyyymmdd}_${(this.fileName || "audit").replace(/\.[^/.]+$/, "")}_${className}_Table.${format}`;
     XLSX.writeFile(wb, outName, { bookType: format, compression: true });
     this.onStatus(`Exported ${outName}.`, "success");
@@ -862,6 +1166,11 @@ export class QcpAudit {
 
   // ---------------- lifecycle ----------------
   destroy() {
+    this.rulesLoadRevision++;
+    this.companionSession.dispose();
+    this.idsRevision++;
+    this.idsSession.dispose();
+    this.ifcSource = "";
     try {
       this.table.destroy();
     } catch (e) {

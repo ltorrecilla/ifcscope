@@ -89,12 +89,18 @@ export function relationshipBlocks(state) {
 }
 
 /** workbook with the relationship results (only the groups listed in
- *  opts.groups when given, i.e. one use case); null when there are none */
+ *  opts.groups when given, i.e. one use case); null when there are none,
+ *  unless opts.allowEmpty: then a file without result sheets (one visible
+ *  note sheet + REL_META), so a run that found nothing replaces an older
+ *  file instead of leaving its rows to be read back */
 export function buildRelationshipsWorkbook(state, XLSX, info = {}, opts = {}) {
   const only = Array.isArray(opts.groups) ? new Set(opts.groups) : null;
   const blocks = relationshipBlocks(state).filter((b) => !only || only.has(b.group));
-  if (!blocks.length) return null;
+  if (!blocks.length && !opts.allowEmpty) return null;
   const wb = XLSX.utils.book_new();
+  // Excel needs one visible sheet; the reader only follows REL_META
+  if (!blocks.length)
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["No results in the last run."]]), "No results");
   const used = new Set([REL_META_SHEET.toUpperCase()]);
   const meta = { version: 2, federation: info.federation || "", generatedAt: info.generatedAt || new Date().toISOString(), author: info.author || "", sheets: [] };
   for (const b of blocks) {

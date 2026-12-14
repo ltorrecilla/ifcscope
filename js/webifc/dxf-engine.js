@@ -245,7 +245,7 @@ export async function runDxfExport(config, context) {
 
     finalizeDrawing(drawing);
     const s = drawingStats(drawing);
-    totalLines += s.lineCount;
+    totalLines += s.lineCount + s.joinedPolylineCount; // joined polylines replace lines (S5)
     drawings.push(drawing);
   }
 
@@ -287,7 +287,7 @@ export async function runDxfExport(config, context) {
 
     finalizeDrawing(fdrawing);
     const fs = drawingStats(fdrawing);
-    totalLines += fs.lineCount;
+    totalLines += fs.lineCount + fs.joinedPolylineCount;
     drawings.push(fdrawing);
   }
 

@@ -19,7 +19,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 // i18n: window.t (common.js) with the English text as fallback
 const tt = (k, fb, v) =>

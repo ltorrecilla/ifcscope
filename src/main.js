@@ -16,11 +16,20 @@ import * as OBF from "@thatopen/components-front";
 import * as WEBIFC from "web-ifc";
 import * as BUI from "@thatopen/ui";
 import { ViewportGizmo } from "three-viewport-gizmo";
-import { aecGizmoOptions, createLoadCameraFramer } from "./viewer-navigation.js";
+import {
+  aecGizmoOptions, angleDelta, createLoadCameraFramer, createProjectionPolicy,
+  nearestAxis, nearFaceShift, orthoClip, orthoHeight, perspectiveDepth,
+} from "./viewer-navigation.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { openDxfWizard } from "./dxf-wizard.js";
 import { initTabletUI, createTapTracker } from "./tablet-ui.js";
 import "./tablet-ui.css";
+import { createElementOverlay, createSelectionOverlay } from "./element-overlay.js";
+import { createSectionHandles } from "./section-handles.js";
+import { createClashZonesView } from "./clash-zones-view.js";
+import { classifyDaylightGlazing } from "./daylight-glazing.js";
+import { createDaylightPreview } from "./daylight-preview.js";
+import { AO_SKY_TINT, FILL_SCALE, REAL_TIME_EXPOSURE, TRACED_EXPOSURE, installTracedToneMapping, setAoTint } from "./daylight-grade.js";
 let tabletUi = null;
 const isTabletMode = () => document.documentElement.classList.contains("viewer-tablet");
 // 3D export (js/webifc): mesh layer + scope resolution; console probes
@@ -32,6 +41,24 @@ import "../js/webifc/exp-panel.js";  // window.__openExportPanel
 // project-mode handoff from the Project Hub (?project=&open=), M1:
 // resolves the folder, the .ltf and the shared frag helpers
 import { initCdeViewer, offsetsEqual, cdeToast } from "../js/webifc/coo-cde.js";
+import { nearestAllowedHit } from "../js/webifc/cls-pick.js";
+// IFC (Z up) <-> scene (Y up): the one owner of the axis mapping
+import { ifcToScene, sceneToIfc } from "../js/webifc/coo-axes.js";
+// One painter at a time: classifier, Filter, Ext, clash, compare (S7)
+import { createPaintOwner } from "./paint-owner.js";
+import { createPickGuard } from "./pick-guard.js";
+// Add models to a loaded scene: which picked files may join (P22)
+import { planModelAdd } from "./model-add.js";
+// Minimap (P16): map maths and the corner view
+import { captureSquare, mapFrame, hfovFrom, cameraMarker, dirFromDrag, grayPixels } from "./nav-minimap.js";
+import { createMinimapView } from "./nav-minimap-view.js";
+import { createGhostLook, pickGhostMode } from "./ghost-dither.js";
+// What the viewer shows of one model: one rule for screen, sections, export
+import { visibilityFor } from "./visibility-core.js";
+// Align by Pyramid: scanner, pairing and move math (pure)
+import {
+  scanPyramids, parseKeywords, pyramidPose, angleDiff, DEFAULT_PYRAMID_KEYWORDS, PYRAMID_ROT_TOLERANCE,
+} from "../js/webifc/coo-pyramid.js";
 // ONE IFC -> frag pipeline, shared with the Project Hub converter
 // (js/hub/hub-convert.js via its worker build) and a future CLI.
 import {
@@ -74,7 +101,7 @@ const viewerSection = document.getElementById("viewer-3d-section");
 const threeContainer = document.getElementById("three-container");
 
 // UI text: window.t from js/common.js (current language, English fallback,
-// {name} placeholders). Keys live in lang/<code>/ifc-viewer-audit.js.
+// {name} placeholders). Keys live in lang/<code>/ifcscope.js.
 function uiText(key, fallback, vars) {
   if (typeof window.t === "function") return window.t(key, fallback, vars);
   return String(fallback).replace(/\{(\w+)\}/g, (m, k) => (vars && vars[k] != null ? String(vars[k]) : m));
@@ -148,6 +175,26 @@ const ENHANCED_NAV_KEY = "liteaeco_viewer_enhanced_nav";
 function readEnhancedNav() {
   try { return localStorage.getItem(ENHANCED_NAV_KEY) !== "0"; } catch { return true; }
 }
+// Minimap (P16, D99): off by default; the user's choice is remembered.
+const MINIMAP_KEY = "liteaeco.viewer.minimap";
+function readMinimapOn() {
+  try { return localStorage.getItem(MINIMAP_KEY) === "1"; } catch { return false; }
+}
+// IDS / QCheck results: see-through overlay fill (default) or solid colour
+// painted on the elements (P12b). Remembered in this browser.
+const AUDIT_SEE_THROUGH_KEY = "liteaeco_viewer_audit_see_through";
+function readAuditSeeThrough() {
+  try { return localStorage.getItem(AUDIT_SEE_THROUGH_KEY) !== "0"; } catch { return true; }
+}
+// Visualization grade (S9g): while Visualization draws, the path tracer's tone
+// curve and an AO sky tint replace the lighting preset's. False if three.js
+// lacks the CustomToneMapping stub; Visualization then keeps the preset curve.
+const tracedToneMapping = installTracedToneMapping(THREE.ShaderChunk);
+let daylightGradeActive = false;
+
+// user hides while no model record exists (classic flow before registration)
+const looseUserHidden = new Set();
+
 const state = {
   engineReady: true,
   loadedFile: null,
@@ -177,7 +224,9 @@ const state = {
   modelRoot: null,
   gridVisible: false,
   firstPerson: false, // first-person walk mode (WASD); never persisted
+  minimapOn: readMinimapOn(), // P16: map in the view cube's corner
   enhancedNav: readEnhancedNav(), // raycast orbit pivot + click gizmo; ON by default, the user's choice is remembered
+  auditSeeThrough: readAuditSeeThrough(), // IDS/QCheck fill through walls (true) or solid colour (false)
   metaInfo: {},
   sourceCounts: {}, // parsed entity counts from IFC text
   currentModelId: null, // stable id used by the fragments runtime/cache
@@ -190,7 +239,13 @@ const state = {
   isolateActive: false,
   isolatedExpressIDs: [],
   isolatedByModel: null, // Map(model -> Set<id>) while the filter isolates across models
-  userHiddenExpressIDs: new Set(),
+  isolatedModel: null, // model the toolbar isolation belongs to (D62); null = active model
+  // User hides are kept per model (rec.userHidden, D61): this reads the
+  // ACTIVE model's set, so a hide survives an active-model switch. Never
+  // assign it; clear every model with clearAllUserHides().
+  get userHiddenExpressIDs() {
+    return this.models?.get(this.currentModelId)?.userHidden ?? looseUserHidden;
+  },
   classifierReady: false,
   classifierBuilding: false,
   classifierMode: "IFCCLASS",
@@ -199,7 +254,7 @@ const state = {
   classifierActiveKeys: new Set(),
   classifierVisibleExpressIDs: null,
   classifierColorOverrides: new Map(), // classifier group key -> material override colour
-  classifierColoredExpressIDs: new Set(), // express IDs currently reset/restored by colour overrides
+  classifierColoredExpressIDs: new Map(), // model -> Map(localId -> colour) painted by classifier colour overrides
   classifierPaletteOpenKey: null,
   classifierModelTags: new Map(), // model group key -> discipline tag code used for stable model colours
   // Filter panel (models → IFC classes → property → value groups)
@@ -258,7 +313,13 @@ const state = {
   doubleSided: true, // single-sided = backface culling on (faster); flip to
   // true if a model shows holes/inverted faces (bad winding)
   motionResolution: true, // Settings toggle — drop render resolution while the camera moves (only when frames are slow)
-  maxPixelRatio: 0.75, // cap render resolution — default Low (0.75);
+  daylightPixelLimit: 960 * 600, // Settled path-traced image, in pixels.
+  daylightLivePreview: true, // Path-traced blocks while the camera moves. Session only.
+  daylightProbeCache: true, // Path tracing reuses baked probe light after the first bounce. Session only.
+  daylightAutoExposure: true, // Visualization brightens dark views on its own (S9h). Session only.
+  daylightExposure: 0, // Visualization exposure offset in EV, -2..+2 (S9h). Session only.
+  ghostLook: "auto", // Settings → Ghost look: auto | fast | classic (src/ghost-dither.js). Session only.
+  maxPixelRatio: 1, // cap render resolution — default Low (0.75);
   // Settings → Render quality offers Performance (1) and Balanced (1.5).
   backgroundColor: document.documentElement.classList.contains("dark") ? "#2a2e37" : "#f3f4f6",
   backgroundFollowTheme: true, // explicit presets opt out until Follow app theme is selected
@@ -267,8 +328,8 @@ const state = {
   orthographicCamera: false, // Settings toggle for OrthoPerspectiveCamera projection
   measurePrecision: 2, // decimals on measurement & auto-dim labels
   sectionFill: true, // fill clip-plane cuts with a solid colour cap
-  sectionFillColor: "#9aa5b1",
-  sectionFillOffset: -0.005, // push the cap this far off the cut (model units) so
+  sectionFillColor: "#3f3f46",
+  sectionFillOffset: -0.001, // push the cap this far off the cut (model units) so
   // it never sits coplanar with the clipped faces — kills the z-fight flicker
   sectionPlaceOffset: 0.01, // nudge a newly-placed plane this far off the picked
   // face along its outward normal, so the cut never lands coplanar (no flicker)
@@ -283,8 +344,8 @@ const state = {
   clickGizmoTimer: null,
   sectionMode: false,
   sectionPlane: null,
-  userSectionPlane: null,
-  horizontalPlane: null,
+  userSectionPlanes: [], // free section planes (SimplePlane), oldest first
+  horizontalPlane: null, // the one horizontal section; counts towards the cap
   sectionDragActive: false,
   lastPickPoint: null,
   lastPickNormal: null,
@@ -294,6 +355,26 @@ window.viewerState = state;
 window.__appState = state;
 window.__updateFragments = updateFragments;
 window.selectByExpressID = selectByExpressID;
+
+// One painter at a time (classifier speed plan S7). A tool claims before it
+// paints; the previous painter's release clears its paint and resets its
+// panel. Feature modules reach it as window.__paintOwner.
+const paintOwner = createPaintOwner({
+  onChange: (owner, previous) => {
+    window.dispatchEvent(new CustomEvent("paint-owner-changed", { detail: { owner, previous } }));
+  },
+  onError: (err, owner) => console.warn(`[paint-owner] release of ${owner} failed`, err),
+});
+window.__paintOwner = paintOwner;
+
+// Shared pick guard (P9 C3): clash review (and later compare Overlap)
+// register { active, allow }; every pick and selection gate below asks this
+// one bridge. Modules loaded earlier queue on window.__pendingPickGuards.
+const pickGuard = createPickGuard({
+  pending: Array.isArray(window.__pendingPickGuards) ? window.__pendingPickGuards : [],
+  onError: (err, owner) => console.warn(`[pick-guard] ${owner} failed`, err),
+});
+window.__pickGuard = pickGuard;
 
 // ------------------------------------------------------------
 // External Data overlay - viewer bridge (FEDERATED, Phase 3).
@@ -357,12 +438,22 @@ window.__extViewer = {
     const groups = this._norm(arg);
     if (!groups.length) return;
     // isolation is federation-wide: every loaded model hides first, only
-    // the listed elements per model come back
-    for (const [, r] of state.models) {
-      if (r.model) _visAtRegister.delete(r.model); // a full pass next time
-      try { await r.model?.setVisible?.(undefined, false); } catch { /* per-model best effort */ }
-    }
+    // the listed elements per model come back. Models run side by side;
+    // within one model hide stays before show.
+    const done = new Set();
+    await Promise.all([...state.models.values()].map(async (r) => {
+      const model = r.model;
+      if (!model) return;
+      done.add(model);
+      _visAtRegister.delete(model); // a full pass next time
+      try { await model.setVisible?.(undefined, false); } catch { /* per-model best effort */ }
+      for (const g of groups) {
+        if (g.model !== model) continue;
+        try { if (model.setVisible) await model.setVisible(g.ids, true); } catch { /* ditto */ }
+      }
+    }));
     for (const g of groups) {
+      if (done.has(g.model)) continue;
       try { if (g.model?.setVisible) await g.model.setVisible(g.ids, true); } catch { /* ditto */ }
     }
     updateFragments(true);
@@ -450,7 +541,8 @@ function refreshLoadedModelCameras(force = true) {
 function handleViewerCameraChanged() {
   state.orthographicCamera = isOrthographicCameraActive();
   refreshLoadedModelCameras(true);
-  resetViewCubeGizmoForActiveCamera();
+  retargetViewCubeGizmo();
+  syncProjectionSetting();
   applyCurrentBackgroundToScene(false);
   updateMeasureLabels();
   updateGizmoScales();
@@ -487,12 +579,177 @@ function setOrthographicCamera(enabled) {
     }
   }
 
-  projection.set(nextProjection);
+  projectionPolicy.setManual(!!enabled);
+  switchProjection(nextProjection);
   state.orthographicCamera = isOrthographicCameraActive();
-  handleViewerCameraChanged();
   return state.orthographicCamera;
 }
 window.setOrthographicCamera = setOrthographicCamera;
+
+// ============================================================
+// PROJECTION SWITCH + GIZMO AXIS VIEWS
+// ------------------------------------------------------------
+// Every Perspective <-> Orthographic change runs through switchProjection(),
+// the library's own callers (Viewpoint.go) included: projection.set is
+// replaced on the camera instance right after it is created.
+// The library's switch cannot be used: its height formula magnifies ~20%, it
+// drops the ortho zoom on the way back, forces a 200 unit distance, takes
+// middle-drag pan away, and its way back is asynchronous.
+// Trap: camera-controls keeps the pivot off-centre with a focal offset. Depth
+// is distance + offset.z; X/Y must survive the switch or the view jumps.
+// ============================================================
+const projectionPolicy = createProjectionPolicy();
+const AXIS_EXIT_DRAG_PX = 4;
+const AXIS_EXIT_PIVOT_WAIT_MS = 150;
+let axisExitGesture = null; // the last press made in an axis view
+let gizmoAxisClick = false; // an axis animation is running
+let gizmoDragBase = null; // angles at gizmo press
+let orthoSceneSphere = null; // cached: read on every controls "update"
+let perspectiveMaxDistance = null;
+const _clipForward = new THREE.Vector3();
+const _clipOffset = new THREE.Vector3();
+
+/**
+ * Shows the real projection in an open Settings panel.
+ */
+function syncProjectionSetting() {
+  const input = document.querySelector('input[data-setting="orthographicCamera"]');
+  if (input) input.checked = isOrthographicCameraActive();
+}
+
+/**
+ * Applies whatever projection the policy asks for.
+ */
+function syncProjectionToPolicy(options) {
+  switchProjection(projectionPolicy.orthographic ? "Orthographic" : "Perspective", options);
+}
+
+/**
+ * Leaves an automatic axis view; a Settings orthographic view is left alone.
+ */
+function leaveAxisView(options) {
+  if (projectionPolicy.mode !== "axis") return;
+  projectionPolicy.leaveAxis();
+  syncProjectionToPolicy(options);
+}
+
+/**
+ * Re-reads the model sphere used for orthographic clipping.
+ */
+function refreshOrthoSceneBounds() {
+  const box = getModelBox();
+  orthoSceneSphere = box && !box.isEmpty() ? box.getBoundingSphere(new THREE.Sphere()) : null;
+}
+
+/**
+ * Keeps the orthographic camera in front of the model and its far plane behind it.
+ */
+function refreshOrthoClipping() {
+  const cam = world?.camera?.three;
+  if (!cam?.isOrthographicCamera || !orthoSceneSphere) return;
+  cam.getWorldDirection(_clipForward);
+  const centerDepth = _clipOffset
+    .subVectors(orthoSceneSphere.center, cam.position)
+    .dot(_clipForward);
+  const { pushBack, far } = orthoClip(centerDepth, orthoSceneSphere.radius);
+  if (pushBack > 0.01) world.camera.controls.distance += pushBack;
+  if (Math.abs(cam.far - far) > 1) {
+    cam.far = far;
+    cam.updateProjectionMatrix();
+  }
+}
+
+/**
+ * Changes projection in place: same scale at the pivot, same screen position.
+ * nearFace moves the pivot to the model's nearest face before going back to
+ * perspective (no surface under the cursor). Otherwise that only happens when
+ * the camera would land inside the model.
+ */
+function switchProjection(next, { nearFace = false } = {}) {
+  const component = world?.camera;
+  const controls = component?.controls;
+  const projection = component?.projection;
+  if (!controls || !projection || projection.current === next) return;
+
+  const persp = component.threePersp;
+  const ortho = component.threeOrtho;
+  const toOrtho = next === "Orthographic";
+  const from = toOrtho ? persp : ortho;
+  const to = toOrtho ? ortho : persp;
+
+  const target = controls.getTarget(new THREE.Vector3());
+  const back = controls.getPosition(new THREE.Vector3()).sub(target);
+  const distance = back.length();
+  back.normalize();
+  const offset = controls.getFocalOffset(new THREE.Vector3());
+
+  to.position.copy(from.position);
+  to.quaternion.copy(from.quaternion);
+
+  let depth;
+  if (toOrtho) {
+    depth = distance + offset.z;
+    if (!(depth > 0.01)) depth = Math.max(distance, 0.1);
+    const size = world.renderer.getSize();
+    const height = orthoHeight(depth, persp.fov);
+    const width = height * (size.y > 0 ? size.x / size.y : persp.aspect || 1);
+    ortho.left = -width / 2;
+    ortho.right = width / 2;
+    ortho.top = height / 2;
+    ortho.bottom = -height / 2;
+    ortho.near = 0.1;
+    ortho.zoom = 1;
+    // the library's resize handler scales the frustum relative to this
+    if (size.x > 0 && size.y > 0) component.previousSize = size.clone();
+    perspectiveMaxDistance = controls.maxDistance;
+    controls.maxDistance = Infinity;
+    refreshOrthoSceneBounds();
+  } else {
+    depth = Math.max(0.1, perspectiveDepth(ortho.top - ortho.bottom, ortho.zoom, persp.fov));
+    const box = getModelBox();
+    const hasBox = !!box && !box.isEmpty();
+    const cut = state.clipBoxActive || clipper.list.size > 0;
+    if (hasBox && !cut) {
+      // where perspective would put the camera, pivot offset included
+      const along = ortho.position.clone().sub(target).dot(back);
+      const landing = ortho.position.clone().addScaledVector(back, depth - along);
+      if (nearFace || box.containsPoint(landing)) {
+        target.addScaledVector(back, nearFaceShift(box, target, back));
+        controls.moveTo(target.x, target.y, target.z, false);
+      }
+    }
+    if (perspectiveMaxDistance != null)
+      controls.maxDistance = Math.max(perspectiveMaxDistance, depth);
+    // zoomed far out on a big site: do not lose the model behind the far plane
+    const sphere = hasBox ? box.getBoundingSphere(new THREE.Sphere()) : null;
+    persp.far = Math.max(
+      1000,
+      sphere ? depth + target.distanceTo(sphere.center) + sphere.radius * 2 : 0,
+    );
+  }
+
+  const ACTION = controls.constructor.ACTION;
+  controls.mouseButtons.wheel = toOrtho ? ACTION.ZOOM : ACTION.DOLLY;
+  controls.mouseButtons.middle = controls.mouseButtons.right;
+
+  controls.camera = to;
+  controls.zoomTo(1, false);
+  controls.setFocalOffset(offset.x, offset.y, 0, false);
+  controls.distance = depth;
+  to.updateProjectionMatrix();
+  projection.camera = to;
+  projection.current = next;
+  component.three = to;
+  // Pose the new camera before anyone renders or raycasts with it. No time
+  // passes during a button transition, otherwise pending motion lands at once.
+  controls.update(controls.smoothTime ? 0 : 1 / 60);
+  if (toOrtho) {
+    refreshOrthoClipping();
+    controls.update(0);
+  }
+  to.updateMatrixWorld();
+  projection.onChanged.trigger(to);
+}
 
 // ============================================================
 // MODEL EDGES (Postproduction)
@@ -580,6 +837,20 @@ function desiredPPStyle() {
   return A.COLOR;
 }
 
+// Ghost look owner. The plain canvas is multisampled, so ghosts use
+// alpha-to-coverage; the postproduction targets are not, so with edges or
+// AO on they dither instead. The "Ghost look" setting can force the blended
+// Classic look; Auto picks it on Low render quality (S6). refreshGhostMode()
+// runs from applyPPState, setMaxPixelRatio and the setting.
+const ghostLook = createGhostLook();
+function refreshGhostMode() {
+  return ghostLook.setMode(pickGhostMode({
+    look: state.ghostLook,
+    postproduction: !!(world?.renderer?.postproduction?.enabled),
+    lowQuality: Number(state.maxPixelRatio) < 1,
+  }));
+}
+
 // (Re)applies the postproduction pipeline for the current edges/AO state.
 // Retries once shortly if the pipeline is not initialized yet.
 function applyPPState() {
@@ -590,9 +861,11 @@ function applyPPState() {
     if (!wantOn) {
       if (OBF?.PostproductionAspect) pp.style = OBF.PostproductionAspect.COLOR;
       pp.enabled = false;
+      refreshGhostMode();
       return true;
     }
     pp.enabled = true;
+    refreshGhostMode();
     const style = desiredPPStyle();
     if (style != null) pp.style = style;
     if (state.modelEdges) {
@@ -624,6 +897,7 @@ function applyPPState() {
           samples: 16,
         });
         if ("blendIntensity" in ao) ao.blendIntensity = 0.75;
+        setAoTint(ao, daylightGradeActive ? AO_SKY_TINT : null);
       }
     }
     // excludedObjectsPass re-composites excluded objects over the frame —
@@ -671,12 +945,15 @@ function setModelEdges(on) {
 window.setModelEdges = setModelEdges;
 
 // AO toggle — shares the pipeline and the motion suspension with edges
+let daylightEnabledAo = false;
 function setAmbientOcclusion(on) {
   const pp = world?.renderer?.postproduction;
   if (!pp) {
     state.ambientOcclusion = false;
     return false;
   }
+  // A later user toggle supersedes the AO setting borrowed by Daylight.
+  if (state.ambientOcclusion !== !!on) daylightEnabledAo = false;
   state.ambientOcclusion = !!on;
   applyPPState();
   if (world?.renderer?.update) world.renderer.update();
@@ -794,6 +1071,31 @@ function effectivePixelCap() {
 // the scene. Keep a SimpleCamera fallback for older @thatopen/components builds.
 const ViewerCameraCtor = OBC.OrthoPerspectiveCamera || OBC.SimpleCamera;
 world.camera = new ViewerCameraCtor(components);
+if (world.camera.projection) {
+  // issue restore and any other library caller: same switch, same policy
+  world.camera.projection.set = async (next) => {
+    projectionPolicy.restoreView(next === "Orthographic");
+    syncProjectionToPolicy();
+  };
+  // The library scales the ortho frustum by new / previous canvas size. A hidden
+  // viewer is 0 x 0, which left it NaN for good: skip it, keep the last real size.
+  world.camera.setOrthoPerspCameraAspect = function () {
+    const size = this.currentWorld?.renderer?.getSize();
+    if (!size?.x || !size?.y || !this.previousSize) return;
+    if (!this.previousSize.y) {
+      this.previousSize.copy(size);
+      return;
+    }
+    const cam = this.threeOrtho;
+    const top = cam.top * (size.y / this.previousSize.y);
+    cam.top = top;
+    cam.bottom = -top;
+    cam.right = top * (size.x / size.y);
+    cam.left = -cam.right;
+    cam.updateProjectionMatrix();
+    this.previousSize.copy(size);
+  };
+}
 
 // Zooming into a clash region put geometry INSIDE the default near plane —
 // everything close to the camera was clipped away and the collision itself
@@ -861,6 +1163,23 @@ window.__cooBcfCtx = {
   OBC,
   OBF,
   THREE,
+  // ---- camera, for issue viewpoints ----
+  leaveAxisView: () => leaveAxisView(),
+  // visible height of an orthographic view; null in perspective
+  orthoViewHeight: () => {
+    const cam = world.camera?.three;
+    return cam?.isOrthographicCamera ? (cam.top - cam.bottom) / (cam.zoom || 1) : null;
+  },
+  // completes Viewpoint.go(): it ignores the saved scale and keeps the old pivot offset
+  completeViewpointRestore: (height) => {
+    const controls = world.camera?.controls;
+    const cam = world.camera?.three;
+    if (!controls || !cam) return;
+    controls.setFocalOffset(0, 0, 0, false);
+    const h = Number(height);
+    if (cam.isOrthographicCamera && Number.isFinite(h) && h > 0)
+      controls.zoomTo((cam.top - cam.bottom) / h, false);
+  },
   // ---- view state for issue context (BCF viewpoint enrichment) ----
   // visible models: name + discipline + fingerprint (size/mtime of the
   // source file, same fields the clash cache uses to detect re-exports)
@@ -895,8 +1214,12 @@ window.__cooBcfCtx = {
   // recreate section planes from the shape above (replaces existing ones)
   applyClippingPlanes: (planes) => {
     try {
+      // A view may carry more planes than SECTION_PLANE_CAP (other tools):
+      // all are restored and tracked; the cap only limits adding.
       clipper.deleteAll();
-      state.userSectionPlane = null;
+      state.userSectionPlanes = [];
+      state.horizontalPlane = null;
+      pendingSectionTool = "clip";
       for (const pl of planes || []) {
         if (!Array.isArray(pl.normal) || !Array.isArray(pl.point)) continue;
         const n = new THREE.Vector3(...pl.normal).normalize();
@@ -912,6 +1235,36 @@ window.__cooBcfCtx = {
   // world-space point under a client coordinate (same chain as the orbit
   // pivot): used by BCF issue markers to anchor on the model surface
   raycastPoint: (clientX, clientY) => raycastPointAtPointer({ clientX, clientY }),
+  // ---- auto marker of a new issue (js/webifc/coo-bcf-anchor.js) ----
+  // boxes of the selected elements, scene space (same source as fitToView);
+  // null when nothing is selected
+  selectionBoxes: async () => {
+    const ids = state.selectedExpressIDs || [];
+    const m = state.currentModel;
+    if (!ids.length || typeof m?.getBoxes !== "function") return null;
+    const raw = await m.getBoxes(ids);
+    return (Array.isArray(raw) ? raw : [raw]).filter(Boolean)
+      .map((b) => ({ min: { x: b.min.x, y: b.min.y, z: b.min.z }, max: { x: b.max.x, y: b.max.y, z: b.max.z } }));
+  },
+  // client coordinates of a scene point; inView false when it is behind
+  // the camera or outside the canvas
+  toClient: (p) => {
+    const canvas = world?.renderer?.three?.domElement;
+    const cam = world?.camera?.three;
+    if (!canvas || !cam) return null;
+    const v = new THREE.Vector3(p.x, p.y, p.z).project(cam);
+    const r = canvas.getBoundingClientRect();
+    return {
+      clientX: r.left + ((v.x + 1) / 2) * r.width,
+      clientY: r.top + ((1 - v.y) / 2) * r.height,
+      inView: Math.abs(v.x) <= 1 && Math.abs(v.y) <= 1 && v.z < 1,
+    };
+  },
+  // client coordinates of the 3D canvas centre
+  viewCentre: () => {
+    const r = world?.renderer?.three?.domElement?.getBoundingClientRect();
+    return r && r.width > 0 ? { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 } : null;
+  },
   // GUIDs of the current viewer selection (active model)
   selectionGuids: async () => {
     const ids = state.selectedExpressIDs || [];
@@ -983,65 +1336,253 @@ function setActiveSectionToolButton() {
     if (on) b.setAttribute("active", "");
     else b.removeAttribute("active");
   };
-  set("v3d-btn-clip", state.sectionMode || !!state.userSectionPlane);
+  set("v3d-btn-clip", state.sectionMode || state.userSectionPlanes.length > 0);
   set("v3d-btn-section-down", !!state.horizontalPlane);
   set("v3d-btn-clipbox", !!state.clipBoxActive);
+  // Clear sections: only useful while something is cut or placement is armed
+  const clear = document.getElementById("v3d-btn-section-clear");
+  if (clear) clear.disabled = !(state.sectionMode || hasSectionCut());
 }
 clipper.enabled = true;
 clipper.visible = true;
 clipper.setup({
   color: new THREE.Color("#202932"),
-  opacity: 0, // transparent plane fill — drag still works via the arrow gizmo
+  opacity: 0,
   size: 5,
 });
-// section plane arrow (the plane's TransformControls): the library default
-// (size 1) dwarfs the model, same as the reposition gizmo
-const SECTION_ARROW_SIZE = 0.5;
+// The plane fill is never drawn. At opacity 0 it still wrote depth: a
+// transparent glass tile sorted after it (three sorts by object origin, and a
+// fragments tile's origin can be far from its glass) failed the depth test
+// behind the plane, so windows went see-through near a cut (P11, 2026-12-01).
+clipper.material.visible = false;
+// The plane arrows (TransformControls) are hidden and disabled: global
+// clipping cuts them where planes cross. The HTML dots replace them (D21).
+function hideSectionArrow(plane) {
+  const controls = plane?.controls;
+  if (!controls) return;
+  controls.enabled = false; // an invisible gizmo would still catch the pointer
+  const gizmo = controls.getHelper?.();
+  if (gizmo) gizmo.visible = false;
+}
+// Section planes and the horizontal section together; the section box
+// (6 planes) is separate and exclusive.
+const SECTION_PLANE_CAP = 4;
+function sectionPlaneCount() {
+  return state.userSectionPlanes.length + (state.horizontalPlane ? 1 : 0);
+}
+// True when one more plane may be added; otherwise tells the user why not.
+function canAddSectionPlane() {
+  if (sectionPlaneCount() < SECTION_PLANE_CAP) return true;
+  setViewerStatus(uiText("vwSectionPlaneLimit", "At most {max} section planes. Use the section box for more.", { max: SECTION_PLANE_CAP }));
+  return false;
+}
+// P11: an HTML dot per plane (src/section-handles.js), the only handle; HTML
+// is never cut by the clipping planes.
+const sectionHandles = createSectionHandles({
+  getCamera: () => world.camera.three,
+  getCanvas: () => world.renderer?.three?.domElement,
+  // Lucide SVG by icon name (vendor global, loaded before this module runs)
+  createIcon: (name) => {
+    const icon = window.lucide?.icons?.[name];
+    return icon && window.lucide.createElement ? window.lucide.createElement(icon) : null;
+  },
+  text: (key, fallback) => uiText(key, fallback),
+  onFlip: (plane) => flipSectionPlane(plane),
+  onRemove: (plane, kind) => removeSectionPlaneByHandle(plane, kind),
+  // Fill off while dragging, rebuilt once at release; picking blocked meanwhile.
+  onDragStart: () => {
+    state.sectionDragActive = true;
+    clearSectionFill();
+  },
+  // The dot hands over the new handle point: helper moved, plane rebuilt
+  // from normal + helper (SimplePlane.update).
+  onDragMove: (plane, kind, point) => {
+    plane.helper.position.copy(point);
+    plane.helper.updateMatrixWorld(true);
+    plane.update();
+    if (kind === "box") recenterClipBoxHandles(sectionBoxPlanes(), plane);
+  },
+  onDragEnd: (plane, kind, moved) => {
+    state.sectionDragActive = false;
+    clipperDragBlockedUntil = performance.now() + 250;
+    if (!moved) { rebuildSectionFill(); return; }
+    if (kind === "box") recenterClipBoxHandles(sectionBoxPlanes());
+    refreshSectionClipping();
+    rebuildSectionFill();
+  },
+});
+// Dot menu: Flip turns the kept side over at the same handle point.
+// setFromNormalAndCoplanarPoint resets plane.normal first, so it gets copies.
+function flipSectionPlane(plane) {
+  const normal = plane.normal.clone().negate();
+  const point = plane.helper.position.clone();
+  plane.setFromNormalAndCoplanarPoint(normal, point);
+  plane.helper.updateMatrixWorld(true);
+  refreshSectionClipping();
+  rebuildSectionFill();
+}
+// Dot menu: Remove takes one plane away; a box face removes the whole box.
+function removeSectionPlaneByHandle(plane, kind) {
+  if (kind === "box") { clearClippingBox(); return; }
+  deleteClipperPlane(plane); // onAfterDelete updates state and the dots
+  finishSectionChange();
+  setViewerStatus(uiText("vwSectionPlaneRemoved", "Section plane removed."));
+}
+// The 6 box planes as SimplePlane objects, in createClippingPlanes order.
+function sectionBoxPlanes() {
+  return state.clipBoxPlanes.map((ref) => (typeof ref === "object" ? ref : clipper.list.get(ref)));
+}
+// Every tracked plane with its role. `deleted` is skipped: onAfterDelete runs
+// while that plane is still in clipper.list (see below).
+function sectionHandleTargets(deleted = null) {
+  const out = [];
+  const add = (plane, kind) => {
+    if (plane && plane !== deleted && plane.enabled !== false) out.push({ plane, kind });
+  };
+  state.userSectionPlanes.forEach((p) => add(p, "free"));
+  add(state.horizontalPlane, "horizontal");
+  if (state.clipBoxActive) sectionBoxPlanes().forEach((p) => add(p, "box"));
+  return out;
+}
+function syncSectionHandles(deleted = null) {
+  sectionHandles.sync(sectionHandleTargets(deleted));
+}
 clipper.onAfterCreate.add((plane) => {
-  try { plane?.controls?.setSize?.(SECTION_ARROW_SIZE); } catch (e) { /* older build: default size */ }
+  hideSectionArrow(plane); // box faces too: every plane has a dot
   if (clipBoxCreating) return;
+  // every created plane is tracked, BCF restores included (they arrive as
+  // free planes), so each one can be removed on its own
   if (pendingSectionTool === "horizontal") state.horizontalPlane = plane;
-  else state.userSectionPlane = plane;
+  else state.userSectionPlanes.push(plane);
   pendingSectionTool = "clip";
   state.sectionPlane = getActiveSectionPlane();
   setActiveSectionToolButton();
+  syncSectionHandles();
   setViewerStatus(uiText("vwSectionPlanePlaced", "Section plane placed."));
   updateFragments(true);
   rebuildSectionFill();
 });
-clipper.onAfterDelete.add(() => {
-  if (!clipperHasPlane(state.userSectionPlane)) state.userSectionPlane = null;
-  if (!clipperHasPlane(state.horizontalPlane)) state.horizontalPlane = null;
+// components 3.4.6 fires onAfterDelete from the list's onBeforeDelete: the
+// deleted plane is still in clipper.list here, so it is excluded by identity.
+clipper.onAfterDelete.add((deleted) => {
+  const kept = (p) => !!p && p !== deleted && clipperHasPlane(p);
+  state.userSectionPlanes = state.userSectionPlanes.filter(kept);
+  if (!kept(state.horizontalPlane)) state.horizontalPlane = null;
   state.sectionPlane = getActiveSectionPlane();
-  if (!clipper.list.size) {
+  const remaining = clipper.list.size - (clipperHasPlane(deleted) ? 1 : 0);
+  if (remaining <= 0) {
     state.clipBoxActive = false;
     state.clipBoxPlanes = [];
   }
   setActiveSectionToolButton();
+  syncSectionHandles(deleted);
   updateFragments(true);
   rebuildSectionFill();
 });
-clipper.onBeforeDrag.add(() => {
-  state.sectionDragActive = true;
-  // Drop the fill while dragging; it's rebuilt once at drag end. (Regenerating
-  // mid-drag would be the expensive, useless work we're avoiding.)
-  clearSectionFill();
-});
-clipper.onAfterDrag.add(() => {
-  state.sectionDragActive = false;
-  clipperDragBlockedUntil = performance.now() + 250;
-  refreshSectionClipping();
-  rebuildSectionFill();
-});
+// No clipper.onBeforeDrag / onAfterDrag handlers: they fire only for arrow
+// drags, and the arrows are disabled. Dot drags use the callbacks above.
 
 const scene3 = world.scene.three;
 scene3.background = new THREE.Color(state.backgroundColor);
 
-// While a section plane / clip box is active, the fill caps and the
-// selection edge overlay are pure overhead during camera movement: they are
-// clipped, re-tested and redrawn every frame while fragments streams tiles,
-// which is what tanks the framerate on close zooms. Hide both for the
-// duration of the interaction, restore ~200 ms after the camera settles.
+// ---- clash zones (zones plan S3, .claude/cls-zones-plan.md) ----
+// Outlines and face dots: src/clash-zones-view.js. The zone list belongs to
+// js/webifc/cls-zone-share.js; the clash panel (cls-zones-panel.js) hands it
+// over through window.__clsZonesView and hears back by events:
+//   cls-zone-edited { id, geometry }   a face drag changed a zone
+//   cls-zone-edit-end                  editing ended in the view (Esc, Done)
+const clashZonesView = createClashZonesView({
+  scene: scene3,
+  getCamera: () => world.camera.three,
+  getCanvas: () => world.renderer?.three?.domElement,
+  getOffset: () => state.projectOffset || null,
+  createIcon: (name) => {
+    const icon = window.lucide?.icons?.[name];
+    return icon && window.lucide.createElement ? window.lucide.createElement(icon) : null;
+  },
+  text: (key, fallback) => uiText(key, fallback),
+  requestRender: () => { if (world?.renderer?.update) world.renderer.update(); },
+  onEdited: (id, geometry) => window.dispatchEvent(new CustomEvent("cls-zone-edited", { detail: { id, geometry } })),
+  onEditEnd: () => window.dispatchEvent(new CustomEvent("cls-zone-edit-end")),
+});
+// the project offset may arrive or change with the models: redraw in place
+window.addEventListener("coo-models-changed", () => clashZonesView.refresh());
+// Structure check opening outlines (P10 A7, js/webifc/aln-view.js): a second
+// zones layer, never edited. Zones in project coordinates (cls-zones.js
+// shape: id, color, center, halfSizes, rot); always shown while set.
+const alnMarksView = createClashZonesView({
+  scene: scene3,
+  getCamera: () => world.camera.three,
+  getCanvas: () => world.renderer?.three?.domElement,
+  getOffset: () => state.projectOffset || null,
+  text: (key, fallback) => uiText(key, fallback),
+  requestRender: () => { if (world?.renderer?.update) world.renderer.update(); },
+});
+window.__alnMarks = {
+  set: (zones) => alnMarksView.setZones(Array.isArray(zones) ? zones : [], { shown: true }),
+  clear: () => alnMarksView.setZones([], { shown: true }),
+  count: () => alnMarksView.entries().length, // checks only
+};
+window.addEventListener("coo-models-changed", () => alnMarksView.refresh());
+
+// Scene boxes for new zones: { center, axes [3 unit vectors], half [3] }.
+function sceneBoxFromSectionBox() {
+  if (!state.clipBoxActive) return null;
+  const planes = sectionBoxPlanes();
+  if (planes.length !== 6) return null;
+  const center = new THREE.Vector3();
+  const axes = [], half = [];
+  for (let k = 0; k < 3; k++) {
+    const pMax = planes[2 * k]?.three, pMin = planes[2 * k + 1]?.three;
+    if (!pMax || !pMin) return null;
+    const a = pMin.normal.clone(); // +axis (unit), as recenterClipBoxHandles
+    const sMin = -pMin.constant;
+    const sMax = pMax.constant * -pMax.normal.dot(a);
+    center.addScaledVector(a, (sMin + sMax) / 2);
+    axes.push({ x: a.x, y: a.y, z: a.z });
+    half.push(Math.abs(sMax - sMin) / 2);
+  }
+  return { center: { x: center.x, y: center.y, z: center.z }, axes, half };
+}
+async function sceneBoxOfModels() {
+  let oriented = null;
+  try { oriented = await computeOrientedBoxData(); } catch { oriented = null; }
+  if (oriented) {
+    const e = oriented.rotation.elements; // columns: local x, y, z
+    return {
+      center: { ...oriented.center },
+      axes: [{ x: e[0], y: e[1], z: e[2] }, { x: e[3], y: e[4], z: e[5] }, { x: e[6], y: e[7], z: e[8] }],
+      half: [oriented.halfSizes.x, oriented.halfSizes.y, oriented.halfSizes.z],
+    };
+  }
+  const box = getModelBox();
+  if (!box || box.isEmpty()) return null;
+  const c = box.getCenter(new THREE.Vector3());
+  const h = box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+  return { center: { x: c.x, y: c.y, z: c.z }, axes: [{ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }], half: [h.x, h.y, h.z] };
+}
+window.__clsZonesView = {
+  // zones: stored shape (cls-zones.js); display: { shown, hidden: [id], focus: [id] }
+  setZones: (zones, display) => clashZonesView.setZones(zones, display),
+  setEditing: (id) => clashZonesView.setEditing(id || null),
+  editing: () => clashZonesView.editing(),
+  projectOffset: () => (state.projectOffset ? { x: state.projectOffset.x, y: state.projectOffset.y, z: state.projectOffset.z } : null),
+  sectionBox: () => sceneBoxFromSectionBox(),
+  modelBox: () => sceneBoxOfModels(),
+  // scene boxes of the selected elements, or null
+  selectionBoxes: () => window.__cooBcfCtx?.selectionBoxes?.() ?? Promise.resolve(null),
+  entries: () => clashZonesView.entries(), // checks only
+};
+
+// While a section plane / clip box is active, the selection edge overlay is
+// pure overhead during camera movement: it is clipped, re-tested and redrawn
+// every frame while fragments streams tiles, which is what tanks the
+// framerate on close zooms. Hide it for the duration of the interaction,
+// restore ~200 ms after the camera settles.
+// The section fill stays visible (B12, 2026-12-02): it is fixed in the scene
+// and never rebuilt on camera moves, so it costs one plain unlit draw per
+// frame. It is hidden only while a section plane is dragged (the dot
+// callbacks clear it at drag start and rebuild it at release).
 (function wireClipInteractionPerfGuard() {
   const controls = world?.camera?.controls;
   if (!controls?.addEventListener) return;
@@ -1052,12 +1593,10 @@ scene3.background = new THREE.Color(state.backgroundColor);
   const hideOverlays = () => {
     if (hidden || !clippingActive()) return;
     hidden = true;
-    if (sectionFillGroup) sectionFillGroup.visible = false;
     if (state.selectionEdges) state.selectionEdges.visible = false;
   };
   const showOverlays = () => {
     hidden = false;
-    if (sectionFillGroup) sectionFillGroup.visible = true;
     if (state.selectionEdges) state.selectionEdges.visible = true;
     if (world?.renderer?.update) world.renderer.update();
   };
@@ -1174,6 +1713,57 @@ keyLight.position.set(4, 6, -3);
 scene3.add(keyLight);
 state.keyLight = keyLight; // exposed for runtime tuning (intensity / position)
 
+// ---- Two-level sun shadows (2026-12-02, .claude/shadow-cascade-tracker.md)
+// keyLight's map is sharp but covers only the area around the orbit point
+// (fitShadowToModel); outside it nothing had a shadow. A second sun light
+// carries one coarse map over the whole visible model (fitFarShadow). Each
+// lit fragment takes the near light where the near map covers it, else the
+// far light, so the sun is never counted twice. Both maps are fixed in world
+// space, so the choice stays right while the camera moves between bakes.
+// The far light is in the scene only while shadows are on and the shader
+// patch below applied; it must come after keyLight (light 0 = near).
+const FAR_SHADOW_MAP_SIZE = 2048;
+const farShadowLight = new THREE.DirectionalLight(0xffffff, 0);
+farShadowLight.name = "sun-shadow-far";
+farShadowLight.castShadow = true;
+farShadowLight.shadow.mapSize.set(FAR_SHADOW_MAP_SIZE, FAR_SHADOW_MAP_SIZE);
+
+// Adds the near / far choice to three.js's directional light loop
+// (ShaderChunk.lights_fragment_begin). Active only with exactly two
+// directional shadow lights, i.e. keyLight + farShadowLight. Returns false,
+// and the viewer keeps the single map, if this three.js has other chunk text.
+function patchSunShadowCascade() {
+  const key = "lights_fragment_begin";
+  let chunk = THREE.ShaderChunk[key];
+  if (typeof chunk !== "string") return false;
+  if (chunk.includes("liteNearCovers")) return true;
+  const declAnchor = "DirectionalLightShadow directionalLightShadow;\n\t#endif\n";
+  const loopAnchor = "getDirectionalLightInfo( directionalLight, directLight );\n";
+  if (chunk.split(declAnchor).length !== 2 || chunk.split(loopAnchor).length !== 2) {
+    console.warn("[Shadows] three.js light chunk changed: far shadow cascade off");
+    return false;
+  }
+  chunk = chunk.replace(declAnchor, declAnchor +
+    "\t#if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS == 2 )\n" +
+    "\t// liteAECO: near sun map where it covers this fragment, else the far map\n" +
+    "\tvec3 liteNearCoord = vDirectionalShadowCoord[ 0 ].xyz / vDirectionalShadowCoord[ 0 ].w;\n" +
+    "\tbool liteNearCovers = all( greaterThan( liteNearCoord.xy, vec2( 0.02 ) ) ) &&\n" +
+    "\t\tall( lessThan( liteNearCoord.xy, vec2( 0.98 ) ) ) && liteNearCoord.z <= 1.0;\n" +
+    "\t#endif\n");
+  chunk = chunk.replace(loopAnchor, loopAnchor +
+    "\t\t#if defined( USE_SHADOWMAP ) && ( NUM_DIR_LIGHT_SHADOWS == 2 )\n" +
+    // visible = false also skips that light's shadow lookup (three.js tests
+    // directLight.visible before getShadow): one map sampled per fragment
+    "\t\tif ( ( UNROLLED_LOOP_INDEX == 0 && ! liteNearCovers ) || ( UNROLLED_LOOP_INDEX == 1 && liteNearCovers ) ) {\n" +
+    "\t\t\tdirectLight.color = vec3( 0.0 );\n" +
+    "\t\t\tdirectLight.visible = false;\n" +
+    "\t\t}\n" +
+    "\t\t#endif\n");
+  THREE.ShaderChunk[key] = chunk;
+  return true;
+}
+const sunShadowCascadeReady = patchSunShadowCascade();
+
 // Camera headlight — a point light that follows the camera. Directional and
 // hemisphere lights shade a planar face with ONE value (they only see the
 // normal); a positional light changes angle across the face, so walls get a
@@ -1195,6 +1785,63 @@ if (world?.renderer?.onBeforeUpdate?.add) {
   world?.camera?.controls?.addEventListener?.("update", syncHeadlight);
 }
 syncHeadlight();
+
+// Element overlays (src/element-overlay.js): translucent fills drawn after
+// the scene render, visible through walls. The model itself is never painted,
+// so classifier, filter and clash colours stay untouched.
+// Draw order = registration order: audit results, then the selection on top.
+// Both register here, before the gizmo overlay, so the gizmo stays on top.
+
+// The overlay path needs the fragments draw-chunk API; older engine builds
+// fall back to painting into the model.
+function canUseElementOverlay(model) {
+  return typeof model?.getItemDrawChunks === "function";
+}
+
+// IDS and QCheck results (P12, decision D16): fill only, no outline. The
+// qcp-* painters own the colours; they reach this overlay through the bridge
+// in the qcp-engine-ready detail, never by importing main.js.
+const AUDIT_FILL_OPACITY = 0.45;
+let auditChannelColors = [];
+const auditOverlay = createElementOverlay({
+  THREE,
+  renderer: world.renderer.three,
+  getCamera: () => world.camera?.three,
+  getClipPlanes: () => getActiveClippingPlanes(),
+  getStyle: () => ({
+    channels: auditChannelColors.map((color) => ({ color, opacity: AUDIT_FILL_OPACITY })),
+    outline: null,
+  }),
+  onChange: () => world.renderer?.update?.(),
+});
+world.renderer?.onAfterUpdate?.add?.(() => auditOverlay.render());
+const auditOverlayBridge = {
+  /**
+   * True when results for this model are drawn as an overlay. False when the
+   * user chose solid colours (Settings) or the engine lacks draw chunks:
+   * the qcp painters then colour the elements with setColor.
+   */
+  canShow: (model) => state.auditSeeThrough && canUseElementOverlay(model),
+  /** groups[i] = local ids in colour colors[i]; index = priority (max 4). */
+  show(model, groups, colors) {
+    auditChannelColors = (colors || []).slice(0, 4);
+    return auditOverlay.setModel(model, groups);
+  },
+  clearModel: (model) => auditOverlay.clearModel(model),
+};
+
+// Selection: fill + outline, one model at a time.
+const SELECTION_STYLE = { fillColor: "#93c5fd", fillOpacity: 0.35, outlineColor: "#2563eb", thickness: 2 };
+const SELECTION_STYLE_TABLET = { ...SELECTION_STYLE, thickness: 3 };
+const selectionOverlay = createSelectionOverlay({
+  THREE,
+  renderer: world.renderer.three,
+  getCamera: () => world.camera?.three,
+  getClipPlanes: () => getActiveClippingPlanes(),
+  getStyle: () => (isTabletMode() ? SELECTION_STYLE_TABLET : SELECTION_STYLE),
+  onChange: () => world.renderer?.update?.(),
+});
+world.renderer?.onAfterUpdate?.add?.(() => selectionOverlay.render());
 
 
 // ------------------------------------------------------------
@@ -1264,6 +1911,8 @@ function applyLightIntensities() {
     k *= t * t * (3 - 2 * t);
   }
   keyLight.intensity = k;
+  // the far cascade is the same sun: each fragment uses one of the two
+  farShadowLight.intensity = k;
 }
 
 // Without shadows the key keeps the preset's fixed "nice view" direction;
@@ -1278,18 +1927,21 @@ function applyLightPreset(name) {
   state.lightPreset = LIGHT_PRESETS[name] ? name : "flat";
   const preset = activeLightPreset();
   const renderer = world?.renderer?.three;
+  const traced = daylightGradeActive && tracedToneMapping;
   hemiLight.color.setHex(preset.hemi.sky);
   hemiLight.groundColor.setHex(preset.hemi.ground);
   applyLightIntensities();
   if (!state.shadows) applyPresetKeyDirection();
   if (renderer) {
-    const want =
-      preset.toneMapping === "aces"
+    // Visualization shows the path tracer's curve and exposure (S9g).
+    const want = traced
+      ? THREE.CustomToneMapping
+      : preset.toneMapping === "aces"
         ? THREE.ACESFilmicToneMapping
         : THREE.NoToneMapping;
     const modeChanged = renderer.toneMapping !== want;
     renderer.toneMapping = want;
-    renderer.toneMappingExposure = preset.exposure;
+    renderer.toneMappingExposure = traced ? REAL_TIME_EXPOSURE : preset.exposure;
     if (modeChanged) {
       // tone-mapping mode is compiled into shaders — recompile the scene
       scene3.traverse((obj) => {
@@ -1329,8 +1981,11 @@ function shadowMapSizeForQuality() {
 // to a radius around what the camera is orbiting, clamped to the model box.
 // Rebaked at camera rest — the videogame near-cascade payoff without CSM's
 // per-frame re-render or shader patching.
-const SHADOW_FOCUS_MIN = 8; // metres — never tighter than room scale
-const SHADOW_FOCUS_K = 0.9; // focus radius as a fraction of camera distance
+// Larger radius = wider shadow area but coarser (more jagged) edges: the map
+// size stays the same. Originally 8 m / 0.9; 16 m / 1.6 was too jagged
+// (user, 2026-12-02), so the values sit in between (B9).
+const SHADOW_FOCUS_MIN = 12; // metres: never tighter than this
+const SHADOW_FOCUS_K = 1.25; // focus radius as a fraction of camera distance
 function fitShadowToModel() {
   const cam = keyLight.shadow?.camera;
   if (!cam) return;
@@ -1364,14 +2019,56 @@ function fitShadowToModel() {
 
   // sun direction: solar model (latitude, date, solar time, true north)
   const dir = sunDirVec();
-  keyLight.position.copy(center).addScaledVector(dir, radius * 2);
+  // Depth range: the whole model box along the sun direction. The lateral
+  // box stays ±radius (texel density), but a caster far towards the sun
+  // (behind the camera, off screen) must still be in front of the light:
+  // with the light at 2 x radius, a 30 m column 42 m sunwards of the focus
+  // cast nothing (B7, 2026-12-01). Ortho depth is linear, so a longer range
+  // only needs the bias rescaled to keep the same world-space offset.
+  let alongMax = radius * 2;
+  let alongMin = -radius * 2;
+  for (const x of [box.min.x, box.max.x])
+    for (const y of [box.min.y, box.max.y])
+      for (const z of [box.min.z, box.max.z]) {
+        const a = (x - center.x) * dir.x + (y - center.y) * dir.y + (z - center.z) * dir.z;
+        if (a > alongMax) alongMax = a;
+        if (a < alongMin) alongMin = a;
+      }
+  const pad = Math.max(1, radius * 0.1);
+  const lightDist = alongMax + pad;
+  keyLight.position.copy(center).addScaledVector(dir, lightDist);
   keyLight.target.position.copy(center);
   keyLight.target.updateMatrixWorld();
   cam.left = -radius; cam.right = radius;
   cam.top = radius; cam.bottom = -radius;
-  cam.near = radius * 0.1;
-  cam.far = radius * 4;
+  cam.near = pad * 0.5;
+  cam.far = lightDist - alongMin + pad;
   cam.updateProjectionMatrix();
+  // same world-space bias as the former fixed range (4 x radius, bias -0.0005)
+  keyLight.shadow.bias = (-0.0005 * radius * 4) / (cam.far - cam.near);
+  fitFarShadow(box, dir);
+}
+
+// Far cascade: the whole box of the visible models in one coarse map, used
+// wherever the near (keyLight) map does not reach. Same sun direction.
+function fitFarShadow(box, dir) {
+  if (!farShadowLight.parent) return; // cascade off (shadows off or no patch)
+  const cam = farShadowLight.shadow.camera;
+  const center = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(1, box.getSize(new THREE.Vector3()).length() / 2);
+  const pad = Math.max(1, radius * 0.05);
+  farShadowLight.position.copy(center).addScaledVector(dir, radius + pad);
+  farShadowLight.target.position.copy(center);
+  farShadowLight.target.updateMatrixWorld();
+  cam.left = -radius; cam.right = radius;
+  cam.top = radius; cam.bottom = -radius;
+  cam.near = pad * 0.5;
+  cam.far = 2 * radius + 2 * pad;
+  cam.updateProjectionMatrix();
+  // offsets in world units sized to the coarse texel (acne / floating balance)
+  const texel = (2 * radius) / farShadowLight.shadow.mapSize.x;
+  farShadowLight.shadow.bias = -(2 * texel) / (cam.far - cam.near);
+  farShadowLight.shadow.normalBias = Math.max(0.02, texel);
 }
 
 // ---- solar model (shadows) ----------------------------------------------
@@ -1438,7 +2135,8 @@ function clampSunTime() {
 }
 
 function sunSolarNow() {
-  return solarPosition(sunLatDeg(), SUN_DATES[sunDateKey()].doy, +state.sunTime || 12);
+  // Polar summer includes midnight as a valid solar time.
+  return solarPosition(sunLatDeg(), SUN_DATES[sunDateKey()].doy, state.sunTime);
 }
 
 // Unit vectors in three world space
@@ -1820,17 +2518,63 @@ function scheduleShadowRefit() {
   }, EDGE_REST_DELAY);
 }
 
+// Sets cast/receive on one model surface mesh. Lit model materials only:
+// fragments LOD stand-ins (ShaderMaterial line/box proxies for far or small
+// items) stay out of the shadow map on purpose.
+function flagShadowMesh(obj, on) {
+  if (!obj?.isMesh) return;
+  const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+  const modelSurface = mats.some(
+    (m) => m && (m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshStandardMaterial)
+  );
+  if (!modelSurface) return;
+  obj.castShadow = on;
+  obj.receiveShadow = on;
+}
+// Fragments streams tiles as the camera moves: a tile built after the last
+// setShadows() walk had castShadow false and cast nothing (B6: 30 -> 36
+// meshes while navigating, casting count stuck at 23). Every bake re-flags
+// the loaded models first, and new tiles flag themselves and ask for one
+// rebake per burst (wireShadowTiles).
+// Not done on purpose: drawing every item in full (fragments LodMode
+// ALL_VISIBLE) for the shadows. Tested in isolation it changed no shadow
+// pixel and doubled the GPU time per frame (B8 / B9, 2026-12-01).
+function flagModelShadowMeshes() {
+  for (const model of fragments?.list?.values?.() || []) {
+    model.object?.traverse?.((obj) => flagShadowMesh(obj, true));
+  }
+}
+let shadowTileRebakeTimer = null;
+function wireShadowTiles(model) {
+  model?.tiles?.onItemSet?.add?.(({ value: mesh }) => {
+    if (!state.shadows) return;
+    mesh?.traverse ? mesh.traverse((obj) => flagShadowMesh(obj, true)) : flagShadowMesh(mesh, true);
+    // tiles arrive in bursts after a camera move: one rebake per burst
+    if (shadowTileRebakeTimer) window.clearTimeout(shadowTileRebakeTimer);
+    shadowTileRebakeTimer = window.setTimeout(() => {
+      shadowTileRebakeTimer = null;
+      requestShadowBake();
+    }, 150);
+  });
+}
+
 function requestShadowBake() {
   if (!state.shadows) return;
   const renderer = world?.renderer?.three;
   if (!renderer) return;
+  flagModelShadowMeshes();
   fitShadowToModel();
   updateSunPath(); // model set / camera focus changed: re-seat the disc
   renderer.shadowMap.needsUpdate = true;
 }
 window.refreshShadows = requestShadowBake;
 
+let daylightEnabledShadows = false;
+// Visualization switches Flat lighting to Soft and back (user request 2026-12-05).
+let daylightEnabledSoft = false;
 function setShadows(on) {
+  // A later user toggle supersedes the shadow setting borrowed by Daylight.
+  if (state.shadows !== !!on) daylightEnabledShadows = false;
   state.shadows = !!on;
   if (state.shadows) clampSunTime();
   applyShadowDarkness(); // fill dim + sun-height fade apply only while shadows are on
@@ -1842,7 +2586,7 @@ function setShadows(on) {
   if (!renderer) return;
   const enabledFlips = renderer.shadowMap.enabled !== state.shadows;
   renderer.shadowMap.enabled = state.shadows;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false; // baked; re-baked via requestShadowBake
   keyLight.castShadow = state.shadows;
   if (state.shadows) {
@@ -1858,16 +2602,21 @@ function setShadows(on) {
     keyLight.shadow.normalBias = 0.02;
     if (!keyLight.target.parent) scene3.add(keyLight.target);
   }
-  scene3.traverse((obj) => {
-    if (!obj.isMesh) return;
-    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-    const modelSurface = mats.some(
-      (m) => m && (m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshStandardMaterial)
-    );
-    if (!modelSurface) return;
-    obj.castShadow = state.shadows;
-    obj.receiveShadow = state.shadows;
-  });
+  // Far cascade: in the scene only with shadows on and the shader patch;
+  // without the patch's near / far choice it would add a second sun.
+  // Added after keyLight, so three.js orders it as directional light 1.
+  if (state.shadows && sunShadowCascadeReady) {
+    if (!farShadowLight.parent) {
+      scene3.add(farShadowLight);
+      scene3.add(farShadowLight.target);
+    }
+  } else if (farShadowLight.parent) {
+    scene3.remove(farShadowLight);
+    scene3.remove(farShadowLight.target);
+    farShadowLight.shadow.map?.dispose?.(); // free the 2048 depth map
+    farShadowLight.shadow.map = null;
+  }
+  scene3.traverse((obj) => flagShadowMesh(obj, state.shadows));
   // shadow-map enable/disable changes the compiled shaders — but ONLY the
   // flip needs a recompile. Re-running setShadows for a new model or a map
   // resize must NOT storm needsUpdate across the scene: doing so mid-load
@@ -2496,10 +3245,7 @@ const INITIAL_CAMERA = {
 };
 let enhancedCameraNavigationWired = false;
 let lastAutoOrbitRaycastAt = 0;
-const autoOrbitRaycaster = new THREE.Raycaster();
-const autoOrbitPointer = new THREE.Vector2();
 const autoOrbitLastPoint = new THREE.Vector3();
-const autoOrbitHitPoint = new THREE.Vector3();
 
 configureCameraControls();
 resetCameraToInitial(false);
@@ -2578,6 +3324,7 @@ async function ensureFragmentsReady() {
   await fragmentsReadyPromise;
 }
 
+let daylightPreview;
 /**
  * Requests a fragments/core refresh, optionally forcing an update when available in the current API version.
  */
@@ -2585,6 +3332,22 @@ function updateFragments(force = false) {
   if (!fragments.initialized) return;
   const core = fragments.core;
   if (typeof core.update === "function") core.update(force);
+  // Every visibility change ends in a forced update (viewer, __extViewer,
+  // __cooModels.refresh). Hiding fires no tile event, so the overlays
+  // re-check which of their items are still visible (debounced).
+  if (force) {
+    auditOverlay.refreshVisibility();
+    selectionOverlay.refreshVisibility();
+    daylightPreview?.refreshVisibility();
+  }
+}
+
+// Settings toggle: switches IDS/QCheck results between the see-through fill
+// and solid colours. The qcp painters repaint on the event (qcp-boot.js).
+function setAuditSeeThrough(on) {
+  state.auditSeeThrough = !!on;
+  try { localStorage.setItem(AUDIT_SEE_THROUGH_KEY, state.auditSeeThrough ? "1" : "0"); } catch { /* private mode */ }
+  window.dispatchEvent(new CustomEvent("qcp-audit-style-changed", { detail: { seeThrough: state.auditSeeThrough } }));
 }
 
 // With a clip plane active, fragments.core.update() additionally recomputes
@@ -2681,6 +3444,7 @@ async function initEngine() {
       updateFragmentsThrottled();
       updateMeasureLabels();
       updateGizmoScales();
+      refreshOrthoClipping();
 
       // viewCubeGizmo.update() intentionally omitted — the viewer render loop
       // updates the cube on actual camera movement, avoiding double work here.
@@ -2690,12 +3454,18 @@ async function initEngine() {
     // projection changes. Rebind fragment models and helper UI to the new camera.
     world.onCameraChanged?.add?.(() => handleViewerCameraChanged());
     world.camera.projection?.onChanged?.add?.(() => handleViewerCameraChanged());
+    window.addEventListener("coo-models-changed", () => {
+      if (!isOrthographicCameraActive()) return;
+      refreshOrthoSceneBounds();
+      refreshOrthoClipping();
+    });
 
     initViewCubeGizmo();
 
     fragments.list.onItemSet.add(({ value: model }) => {
       model.useCamera(world.camera.three);
       if (!model.object.parent) scene3.add(model.object);
+      wireShadowTiles(model); // streamed tiles cast shadows too
       // NOTE: no colour re-apply hooks needed here anymore. Classifier colours
       // are applied through the highlight registry, which the worker honours on
       // every tile (re)build — colours survive streaming natively.
@@ -2712,6 +3482,8 @@ async function initEngine() {
     fragments.core.models.materials.list.onItemSet.add(
       ({ value: material }) => {
         setMaterialSidedness(material, state.doubleSided);
+        // ghostMaterial() highlights are drawn without blending (src/ghost-dither.js)
+        ghostLook.adopt(material);
         if (!("isLodMaterial" in material && material.isLodMaterial)) {
           material.polygonOffset = true;
           material.polygonOffsetUnits = 1;
@@ -2826,8 +3598,67 @@ function setLoaderStatus(msg, tone) {
 /**
  * Writes concise status feedback in the 3D viewer toolbar.
  */
-function setViewerStatus(msg) {
-  if (viewerStatus) viewerStatus.textContent = msg || "";
+// Daylight looks for glass only in architectural models (user decision
+// 2026-12-04). Untagged models are scanned: their discipline is unknown, and
+// the single-model viewer often has no tag.
+const DAYLIGHT_GLAZING_DISCIPLINES = new Set(["ARC", "FAC", "INT"]);
+function daylightScansGlazing(model) {
+  for (const rec of state.models.values()) {
+    if (rec.model === model) return !rec.tag || DAYLIGHT_GLAZING_DISCIPLINES.has(rec.tag);
+  }
+  return true;
+}
+
+// True for the one frame a Daylight save reads: the axis gizmo is not drawn.
+let skipGizmoOverlay = false;
+
+// Saves what the viewer shows as PNG. Path-traced mode saves the traced image
+// of this view (on screen, or the finished copy). Real-time saves the next
+// viewer frame, read right after it renders, so AO and reflections match the
+// screen; the axis gizmo is left out.
+function saveDaylightImage(daylight) {
+  const traced = daylight.tracedImage();
+  const pad = n => String(n).padStart(2, "0");
+  const d = new Date();
+  const name = `daylight-${traced ? `path-traced-${traced.samples}` : daylight.mode}-` +
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.png`;
+  const failed = error => {
+    if (error) console.warn("[Daylight] save failed", error);
+    setViewerStatus(uiText("v3dDaylightSaveFailed", "The image could not be saved."), "v3dDaylightSaveFailed");
+  };
+  const download = blob => {
+    if (!blob) return failed();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  const toPng = canvas => {
+    try { canvas.toBlob(download, "image/png"); } catch (error) { failed(error); }
+  };
+  if (traced) return toPng(traced.canvas);
+  // Path-traced mode never falls back to a raster capture.
+  if (daylight.mode === "path-traced") {
+    setViewerStatus(uiText("v3dDaylightSaveNotReady", "The path-traced image is not ready. Wait for it, then save."), "v3dDaylightSaveNotReady");
+    return;
+  }
+  const renderer = world.renderer;
+  const capture = () => {
+    renderer.onAfterUpdate.remove(capture);
+    skipGizmoOverlay = false;
+    toPng(renderer.three.domElement);
+  };
+  skipGizmoOverlay = true;
+  renderer.onAfterUpdate.add(capture);
+  renderer.needsUpdate = true;
+}
+
+function setViewerStatus(msg, translationKey) {
+  if (!viewerStatus) return;
+  if (translationKey) viewerStatus.dataset.i18n = translationKey;
+  else viewerStatus.removeAttribute("data-i18n");
+  viewerStatus.textContent = msg || "";
 }
 
 /**
@@ -3004,6 +3835,9 @@ function showSection(which) {
   }
   if (window.__issuesHideSection) window.__issuesHideSection();
   if (window.__clsHideSection) window.__clsHideSection();
+  if (window.__insHideSection) window.__insHideSection(which); // keeps its dock for the viewer
+  if (window.__cmpHideSection) window.__cmpHideSection(which); // Model Compare (P9 C6): same rule
+  if (window.__alnHideSection) window.__alnHideSection(which); // Structure check dock (P10 A9b): same rule
   // Reset all sections + nav states first
   introSection.style.display = "none";
   viewerSection.classList.add("hidden");
@@ -3613,10 +4447,12 @@ async function handleFileSelection(file) {
   state.selectedExpressID = null;
   state.selectedExpressIDs = [];
   state.highlightedExpressIDs = [];
+  selectionOverlay.clear();
   state.isolateActive = false;
   state.isolatedExpressIDs = [];
   state.isolatedByModel = null;
-  state.userHiddenExpressIDs.clear();
+  state.isolatedModel = null;
+  clearAllUserHides();
   resetClassifierState({ closePanel: true });
   resetFilterState({ closePanel: true, repaint: false }).catch((err) =>
     console.warn("[Filter] reset failed:", err),
@@ -3625,10 +4461,6 @@ async function handleFileSelection(file) {
   state.sectionDragActive = false;
   state.lastPickPoint = null;
   state.lastPickNormal = null;
-  // Colour-streaming sync state (map + painted baseline) belongs to the old model.
-  state.classifierColorIdMap = null;
-  state._colorReapplyPainted = null;
-  colorEpoch++;
   // Project-grid overlay + stashed bytes belong to the previous model.
   disposeProjectGrids();
   document.getElementById("v3d-btn-grids")?.removeAttribute("active");
@@ -4418,26 +5250,28 @@ async function cacheModelAsFragment(file, model, readyBuffer = null, convertMeta
 // ------------------------------------------------------------
 // LARGE_COORD_LIMIT (meters from origin) comes from js/webifc/ifc-convert.js
 
+// state.projectOffset is IFC axes (Z up), metres, like the byte rebase.
+// The box is scene axes (Y up): convert on the way in and on the way out.
+// The offset is kept on root.userData.__projOffsetScene (scene axes), so
+// the pose code can place the model with it (root IS model.object).
 function applyProjectOffsetFromBox(box, root) {
   if (!box || box.isEmpty() || root?.userData?.__projOffsetApplied) return false;
   const center = box.getCenter(new THREE.Vector3());
   if (center.length() < LARGE_COORD_LIMIT) return false; // near origin
   if (!state.projectOffset) {
-    state.projectOffset = new THREE.Vector3(
-      Math.round(center.x),
-      Math.round(center.y),
-      Math.round(center.z),
-    );
+    const c = sceneToIfc(center);
+    state.projectOffset = new THREE.Vector3(Math.round(c.x), Math.round(c.y), Math.round(c.z));
     console.info(
-      "[Model] Georeferenced coordinates detected (center " +
-      `${center.x.toFixed(0)}, ${center.y.toFixed(0)}, ${center.z.toFixed(0)}). ` +
-      "Applying shared project offset:",
+      "[Model] Georeferenced coordinates detected (IFC center " +
+      `${c.x.toFixed(0)}, ${c.y.toFixed(0)}, ${c.z.toFixed(0)}). ` +
+      "Applying shared project offset (IFC axes, m):",
       state.projectOffset,
     );
     window.__cooProject?.setOffset?.(state.projectOffset);
   }
-  root.position.sub(state.projectOffset);
-  root.updateMatrixWorld(true);
+  const pose = poseSceneToIfc(root); // a replayed pose, read before the offset joins
+  root.userData.__projOffsetScene = ifcToScene(state.projectOffset);
+  placeModelObject(root, pose);
   root.userData.__projOffsetApplied = true;
   return true;
 }
@@ -4503,11 +5337,14 @@ async function computeModelBoxFromData(model) {
   }
 }
 
-// world-space Box3 for a fragments model-space box, honoring the offset
+// Scene box for a box taken BEFORE the box-path offset was applied (the
+// load-time data probe, state.modelDataBox). Live boxes (model.box,
+// model.getBoxes) already carry model.object.matrixWorld, offset included:
+// use those as they are, never through here (that subtracted it twice).
 function toSceneBox(box, root) {
   const b = box.clone();
-  if (state.projectOffset && root?.userData?.__projOffsetApplied)
-    b.translate(state.projectOffset.clone().negate());
+  const off = root?.userData?.__projOffsetScene;
+  if (off && root.userData.__projOffsetApplied) b.translate(new THREE.Vector3(-off.x, -off.y, -off.z));
   return b;
 }
 
@@ -4542,6 +5379,7 @@ function registerLoadedModel(model, root, file) {
     active: true,
     hiddenSpaceIds: [],  // IFCSPACE localIds of this model
     spacesHidden: true,  // default; the classifier's IFCSPACE checkbox flips it
+    userHidden: new Set(), // ids the user hid on this model (D61)
   };
   state.models.set(id, rec);
   syncTabKeepAlive();
@@ -4840,6 +5678,9 @@ function syncTabKeepAlive() {
 function unloadModel(modelId) {
   const rec = state.models.get(modelId);
   if (!rec) return false;
+  // the overlay aliases this model's tile buffers: drop it before disposal
+  if (selectionOverlay.model === rec.model) selectionOverlay.clear();
+  auditOverlay.clearModel(rec.model);
   try {
     if (rec.root) {
       rec.root.parent?.remove(rec.root);
@@ -4852,6 +5693,13 @@ function unloadModel(modelId) {
   }
   state.models.delete(modelId);
   if (state.activeModelUserPick === modelId) state.activeModelUserPick = null;
+  // the toolbar isolation of an unloaded model ends with it (D62)
+  if (rec && state.isolatedModel === rec.model) {
+    state.isolateActive = false;
+    state.isolatedExpressIDs = [];
+    state.isolatedModel = null;
+    document.getElementById("v3d-btn-isolate")?.removeAttribute("active");
+  }
   syncTabKeepAlive();
   state.classifierReady = false;
   state.classifierGeneration = (state.classifierGeneration || 0) + 1;
@@ -4872,13 +5720,16 @@ function unloadModel(modelId) {
 // Sequential multi-load with progress ("Processing 2/5: name.ifc").
 // First file behaves exactly like the classic single load; the rest are
 // ADDITIVE (no state reset), sharing the same georeference offset.
-async function loadModelsIntoViewer(files) {
+// append (P22 Add models): every file is additive, the camera never
+// refits and the model that was active before stays active.
+async function loadModelsIntoViewer(files, { append = false } = {}) {
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
   // pill spans the WHOLE queue: geometry and classifier
   bgTaskBegin("Loading in background…");
   const tQueue = performance.now();
   state._loadQueueT0 = tQueue;
+  const keepActiveId = append ? state.currentModelId : null;
   if (list.length > 1) startFragPreloads(list);
   for (let i = 0; i < list.length; i++) {
     const file = list[i];
@@ -4887,11 +5738,11 @@ async function loadModelsIntoViewer(files) {
     window.__pendingIfcFile = file;
     state.loadedFile = file;
     // Frame the first model once. Further models preserve the live camera.
-    state.suppressLoadCameraFits = i > 0;
+    state.suppressLoadCameraFits = append || i > 0;
     state.loadQueueInfo = { index: i + 1, total: list.length, name: file.name };
     showViewerLoading(uiText("vwLoadingModel", "Loading model {i}/{n}: {name}", { i: i + 1, n: list.length, name: file.name }));
     try {
-      await loadModelIntoViewer(file, { additive: i > 0 });
+      await loadModelIntoViewer(file, { additive: append || i > 0 });
     } catch (err) {
       console.error("[Models] load failed for " + file.name, err);
     }
@@ -4900,8 +5751,12 @@ async function loadModelsIntoViewer(files) {
   dropFragPreloads();
   hideViewerLoading();
   // the newest load took the radio while loading; settle on the default
-  // (architectural, else first loaded) before the classifier builds
-  try { applyDefaultActiveModel(); } catch (err) { console.warn("[Models] default active failed", err); }
+  // (architectural, else first loaded) before the classifier builds.
+  // An append gives the radio back to the model active before it (D93).
+  try {
+    if (keepActiveId && state.models.has(keepActiveId)) setActiveModel(keepActiveId);
+    else applyDefaultActiveModel();
+  } catch (err) { console.warn("[Models] default active failed", err); }
   // FORCE a rebuild against the final model set — any build raced during the
   // queue is invalid regardless of what its ready flag says
   state.classifierReady = false;
@@ -4925,21 +5780,64 @@ async function loadModelsIntoViewer(files) {
 }
 window.__cooLoadModels = loadModelsIntoViewer;
 
+// P22 Add models (Settings > Models): loads picked files NEXT TO the loaded
+// ones. Skips duplicates and unsupported files (src/model-add.js, D94);
+// camera and active model stay (D93). Refuses while another load runs.
+// Resolves { busy } or { loaded: [names], skipped: [{ name, reason }] }.
+async function addModelsToViewer(files) {
+  if (state.modelLoading || state.loadQueueInfo) return { busy: true, loaded: [], skipped: [] };
+  // registry keys are the engine's model ids (often the file name), so the
+  // same-file check uses the loader's id of each loaded File instead
+  const loadedEntries = [...state.models.entries()].map(([id, r]) => ({ id: r.file ? getModelIdForFile(r.file) : id, fileName: r.fileName }));
+  const { toLoad, skipped } = planModelAdd(Array.from(files || []), loadedEntries, {
+    idOf: getModelIdForFile,
+    isSupported: isSupportedModelFile,
+  });
+  if (!toLoad.length) return { loaded: [], skipped };
+  // discipline as in the coordination queue: remembered, else from the name
+  for (const f of toLoad) {
+    const key = coordFileKey(f);
+    if (!state.pendingCoordTags.has(key))
+      state.pendingCoordTags.set(key, window.__cooProject?.recallTag?.(f.name) || inferModelTagCode(f.name));
+  }
+  const gridData = state.gridData; // the grids belong to the model shown before
+  const before = new Set(state.models.keys());
+  await loadModelsIntoViewer(toLoad, { append: true });
+  state.gridData = gridData;
+  // page labels follow the active model again, not the last added file
+  const active = state.models.get(state.currentModelId);
+  if (active?.file) {
+    state.loadedFile = active.file;
+    window.__pendingIfcFile = active.file;
+    if (viewerFilename) viewerFilename.textContent = active.fileName;
+  }
+  const loaded = [...state.models.entries()].filter(([id]) => !before.has(id)).map(([, r]) => r.fileName);
+  // a file that failed to load is reported, not silently dropped
+  for (const f of toLoad) {
+    if (!loaded.includes(f.name)) skipped.push({ name: f.name, reason: "failed" });
+  }
+  return { loaded, skipped };
+}
+
 // Active-model switch: per-model UI state must rebuild lazily.
 // Tree/structure indexes belong to the active model; selection state is
 // active-model-scoped (expressIDs are per model).
-window.addEventListener("coo-active-model", async () => {
+// The reset finishes asynchronously and ends by clearing the selection:
+// __cooModels.activeSettled() lets a caller select only after that.
+let activeSwitchSettled = Promise.resolve();
+window.addEventListener("coo-active-model", () => {
+  activeSwitchSettled = resetForActiveModel().catch((err) =>
+    console.warn("[coo] active model reset failed", err),
+  );
+});
+// Everything up to the first await runs inside setActiveModel(). The old
+// selection is dropped there, synchronously: a pick that switched the model
+// selects right after the switch and must survive the async reset below.
+async function resetForActiveModel() {
   const rec = state.models.get(state.currentModelId);
   if (rec && rec.spacesHidden)
     state.defaultHiddenExpressIDs = new Set(rec.hiddenSpaceIds || []);
   else state.defaultHiddenExpressIDs = new Set();
-  // stale highlight on the previous model: reset it where it lives
-  if (state.highlightedExpressIDs.length) {
-    await resetSelectionColoring();
-    updateFragments(true);
-  }
-  // clash inspection survives the switch: re-apply the full ghost + solids
-  await window.__clsRepaintAll?.();
   state.treeBuilt = false;
   // per-model caches: force reindex on next tree/filter access
   state.spatialIndex = null;
@@ -4947,14 +5845,39 @@ window.addEventListener("coo-active-model", async () => {
   state.indexPromise = null;
   state.selectedExpressID = null;
   state.selectedExpressIDs = [];
-  state.highlightedExpressIDs = [];
+  // Empty both property panels with the selection (F4, property-load-plan.md):
+  // they still showed the previous model's element. No worker query, and it
+  // runs before the first await, so a pick that switched the model renders
+  // its own element right after and wins (newest request per panel, L2).
+  renderElementProperties(null);
+  renderViewerProperties();
   try { clearHighlight(); } catch { }
+  selectionOverlay.clear();
+  // stale highlight on the previous model: reset it where it lives (the
+  // reset takes its ids before its first await, so a new highlight is safe)
+  const paintWasReset = state.highlightedExpressIDs.length > 0;
+  if (paintWasReset) {
+    await resetSelectionColoring();
+    updateFragments(true);
+  }
+  // The painting tool's view (clash inspection, later compare) survives the
+  // switch. A switch itself changes no model paint or visibility (selection
+  // S4a, checked on Duplex clash views): the current paint owner repaints
+  // only when a fallback selection paint was just reset, or on engines
+  // without the overlay (P9 C4: owner-supplied repaint, was clash-only).
+  const needRepaint = paintWasReset || !canUseElementOverlay(state.currentModel);
+  const repainted = needRepaint && (await paintOwner.repaint());
+  // the repaint covers a selection made during the switch: show it again
+  if (repainted && pickGuard.active() && state.selectedExpressIDs.length && state.currentModel?.highlight) {
+    await applyFragmentHighlight(state.selectedExpressIDs).catch(() => { });
+    buildSelectionEdges(state.selectedExpressIDs); // the highlight cleared them
+  }
   // tree section currently visible -> rebuild now, else lazily on open
   const treeSection = document.getElementById("tree-inspector-section");
   if (treeSection && !treeSection.classList.contains("hidden")) {
     if (await ensureStructureIndexes()) await buildAndRenderTree();
   }
-});
+}
 
 // which loaded model owns this raycast hit? null = unknown/active
 function resolveHitOwnerModel(hit) {
@@ -4977,6 +5900,13 @@ window.__cooDisciplines = () =>
   MODEL_TAG_DEFINITIONS_SORTED.map((t) => ({ code: t.code, label: t.label, role: !!t.role }));
 
 window.__cooModels = {
+  // Daylight queries are on demand. Discard results if the model was replaced mid-scan.
+  async daylightGlazing(id) {
+    const model = state.models.get(id)?.model;
+    if (!model) return null;
+    const panes = await classifyDaylightGlazing(model);
+    return state.models.get(id)?.model === model ? panes : null;
+  },
   list: () => [...state.models.entries()].map(([id, r]) => ({
     id,
     fileName: r.fileName,
@@ -4987,7 +5917,20 @@ window.__cooModels = {
     active: r.active,
   })),
   setVisible: setModelVisible,
+  // Transient whole-model hide for a feature view (clash review): toggles
+  // model.object only. rec.visible, the model list and per-item states are
+  // untouched, so the user's eye toggle and classifier filters survive.
+  // The caller must restore it (hidden = false) and call refresh() once
+  // after a batch (no per-call fragments update). Returns false if unknown.
+  setSceneHidden: (modelId, hidden) => {
+    const obj = state.models.get(modelId)?.model?.object;
+    if (!obj) return false;
+    obj.visible = !hidden;
+    return true;
+  },
   setActive: userSetActiveModel,
+  // resolves when the latest active-model switch has reset its per-model state
+  activeSettled: () => activeSwitchSettled,
   // building grid angle (deg, 0-90) of the federation, or null (clash engine)
   planAngle: () => getFederationPlanAngle(),
   // far-away models (misplaced coordinates): [{ id, fileName, gap (m) }]
@@ -5002,23 +5945,38 @@ window.__cooModels = {
   },
   setTag: setModelTag,
   unload: unloadModel,
+  // P22: add files next to the loaded models (see addModelsToViewer)
+  add: addModelsToViewer,
   // diff/paint support: raw fragments model + File for a registry entry
   raw: (id) => {
     const r = state.models.get(id);
     return r ? { model: r.model, root: r.root, file: r.file } : null;
   },
   refresh: () => updateFragments(true),
-  // 3D export scope helpers. visibleIds: Set of localIds visible under the
-  // viewer's own restrictions (classifier / isolate / hidden) for the ACTIVE
-  // model, or null = everything; other models answer null (fragments'
-  // model.visibleItems is the primary source, this is the fallback).
+  // re-apply the viewer's own visibility (classifier, hidden spaces, user
+  // hides) to every model, e.g. after a feature isolation (Model Insights)
+  restoreVisibility: () => refreshViewerVisibility(),
+  // Export scope helpers (P19 Release 2, D64). Read only, every model.
+  // visibilityOf(id): what the viewer shows of that model,
+  //   { hiddenAll, keep: Set|null (null = every id), hide: Set,
+  //     spacesHidden: number of default-hidden spaces }, or null (unknown id).
+  //   Sets are copies. Export filters its own id list with it.
+  visibilityOf: (id) => {
+    const rec = state.models.get(id);
+    if (!rec) return null;
+    const view = visibilityOfRec(rec);
+    return { ...view, spacesHidden: rec.spacesHidden ? rec.hiddenSpaceIds?.length || 0 : 0 };
+  },
+  // visibleIds(id): Set of localIds kept by classifier / isolation minus the
+  // hidden ones, or null = no keep set (use visibilityOf for the hides).
+  // Kept for older callers; now answers every model.
   visibleIds: (id) => {
-    if (state.models.get(id)?.model !== state.currentModel) return null;
-    const base = getVisibleExpressIDs();
-    const hidden = state.userHiddenExpressIDs;
-    const dflt = state.defaultHiddenExpressIDs;
-    if (!base) return null; // no universe to subtract from; visibleItems covers hidden
-    return new Set([...base].filter((x) => !hidden.has(x) && !dflt.has(x)));
+    const rec = state.models.get(id);
+    if (!rec) return null;
+    const view = visibilityOfRec(rec);
+    if (view.hiddenAll) return new Set();
+    if (!view.keep) return null;
+    return new Set([...view.keep].filter((x) => !view.hide.has(x)));
   },
   // selectedIds: current selection, active model only (picks are per model)
   selectedIds: (id) => {
@@ -5074,23 +6032,26 @@ window.__cooModels = {
     ...spec,
     color: new THREE.Color(spec.color ?? 0xffffff),
   }),
-  // ghost fill in the spirit of the IFCSPACE transparent look: white,
-  // barely visible, double-sided, never writing depth
+  // ghost fill in the spirit of the IFCSPACE transparent look: slate,
+  // barely visible, double-sided, never writing depth. The material hook
+  // recognises these flags (opacity up to GHOST_OPACITY_MAX) and draws the
+  // ghost opaque, by alpha-to-coverage or dither (src/ghost-dither.js).
   ghostMaterial: (opacity = 0.05) => ({
-    color: new THREE.Color("#ffffff"),
+    color: new THREE.Color("#94a3b8"),
     opacity,
     transparent: true,
     renderedFaces: 1,
     depthTest: true,
     depthWrite: false,
   }),
-  fitToBox: ({ min, max }, pad = 2) => {
+  // smooth = false jumps at once (Insights bar clicks)
+  fitToBox: ({ min, max }, pad = 2, smooth = true) => {
     try {
       const b = new THREE.Box3(
         new THREE.Vector3(min.x - pad, min.y - pad, min.z - pad),
         new THREE.Vector3(max.x + pad, max.y + pad, max.z + pad),
       );
-      fitBoxPreserveOrientation(b);
+      fitBoxPreserveOrientation(b, undefined, smooth !== false);
       updateFragments(true);
       return true;
     } catch (err) {
@@ -5114,7 +6075,7 @@ window.__cooModels = {
             new THREE.Vector3().copy(b.min),
             new THREE.Vector3().copy(b.max),
           );
-        if (!bx.isEmpty()) { union.union(toSceneBox(bx, r.root)); any = true; }
+        if (!bx.isEmpty()) { union.union(bx); any = true; } // getBoxes: scene space already
       }
       if (any) fitBoxPreserveOrientation(union);
       return any;
@@ -5132,7 +6093,7 @@ window.__cooModels = {
 // space equals scene space for an unmoved model. A pose is a user
 // offset on top of that, stored in IFC terms (metres, plan rotation in
 // degrees about IFC Z, pivot = IFC origin) and applied to model.object
-// only; rec.root stays georef's. Conversion lives HERE and nowhere else:
+// only; rec.root stays georef's. Axes: js/webifc/coo-axes.js
 //   IFC (x, y, z) -> scene (x, z, -y);  rotation about IFC Z -> object.rotation.y
 // Consumers (clash engine, DXF, BCF marker) read object.matrixWorld and
 // never need to know. Persistence goes through the project registry
@@ -5147,29 +6108,59 @@ function poseScaleOf(p) {
   return Number.isFinite(s) && s > 0 ? s : 1;
 }
 function poseIfcToScene(p) {
+  const t = ifcToScene(p);
   return {
-    px: +p.x || 0,
-    py: +p.z || 0,
-    pz: -(+p.y || 0),
+    px: t.x,
+    py: t.y,
+    pz: t.z,
     ry: THREE.MathUtils.degToRad(+p.rot || 0),
     sc: poseScaleOf(p),
   };
 }
+// Box-path georef offset under a pose. A model rebased from its box (no byte
+// rebase) keeps survey-sized data, so model.object also carries the shared
+// offset (userData.__projOffsetScene, scene axes; set by
+// applyProjectOffsetFromBox). Turning and scaling it with the pose keeps the
+// pivot at the rebased IFC origin, as for byte-rebased models:
+//   object.position = pose translation - R(rot) * scale * offset
+// Returns that rotated, scaled offset, or null for a model without one.
+const POSE_UP_AXIS = new THREE.Vector3(0, 1, 0);
+function poseBoxOffset(obj, ry, sc) {
+  const off = obj?.userData?.__projOffsetScene;
+  if (!off) return null;
+  return new THREE.Vector3(off.x, off.y, off.z).multiplyScalar(sc).applyAxisAngle(POSE_UP_AXIS, ry);
+}
+// Writes a pose (IFC terms) onto model.object, box-path offset included.
+// Scene transform only: no persistence, no events (see applyPoseToRec).
+function placeModelObject(o, pose) {
+  const s = poseIfcToScene(pose);
+  o.position.set(s.px, s.py, s.pz);
+  const off = poseBoxOffset(o, s.ry, s.sc);
+  if (off) o.position.sub(off);
+  o.rotation.set(0, s.ry, 0);
+  o.scale.setScalar(s.sc);
+  o.updateMatrixWorld(true);
+}
+// Reads the pose back from model.object (inverse of placeModelObject).
 function poseSceneToIfc(obj) {
   const r = (v) => Math.round(v * 1e6) / 1e6;
+  const off = poseBoxOffset(obj, obj.rotation.y, obj.scale.x);
+  const t = sceneToIfc(off ? obj.position.clone().add(off) : obj.position);
   return {
-    x: r(obj.position.x),
-    y: r(-obj.position.z),
-    z: r(obj.position.y),
+    x: r(t.x),
+    y: r(t.y),
+    z: r(t.z),
     rot: r(THREE.MathUtils.radToDeg(obj.rotation.y)),
     scale: Math.round(obj.scale.x * 1e9) / 1e9,
   };
 }
+// function declarations (hoisted): callers may run before this line
 function pointSceneToIfc(v) {
-  return { x: v.x, y: -v.z, z: v.y };
+  return sceneToIfc(v);
 }
 function pointIfcToScene(p) {
-  return new THREE.Vector3(+p.x || 0, +p.z || 0, -(+p.y || 0));
+  const t = ifcToScene(p);
+  return new THREE.Vector3(t.x, t.y, t.z);
 }
 function poseIsZero(p) {
   return !p || (Math.abs(p.x) < 1e-9 && Math.abs(p.y) < 1e-9 && Math.abs(p.z) < 1e-9 && Math.abs(p.rot) < 1e-9 &&
@@ -5192,11 +6183,7 @@ function afterPoseChange(rec, pose) {
 function applyPoseToRec(rec, pose, { persist = true } = {}) {
   applyPoseToRec._staged = !persist;
   const o = rec.model.object;
-  const s = poseIfcToScene(pose);
-  o.position.set(s.px, s.py, s.pz);
-  o.rotation.set(0, s.ry, 0);
-  o.scale.setScalar(s.sc);
-  o.updateMatrixWorld(true);
+  placeModelObject(o, pose);
   const clean = poseSceneToIfc(o);
   if (persist) {
     try { window.__cooProject?.setPose?.(rec.fileName, poseIsZero(clean) ? null : clean); }
@@ -5356,6 +6343,13 @@ async function posePickRaycast(e, snap = false, verify = false) {
   const canvas = world?.renderer?.three?.domElement;
   const camera = world?.camera?.three;
   if (!canvas || !camera) return null;
+  // clash review: clashed elements only, and no snapping to ghost corners
+  if (clashPickActive()) {
+    const r = await castClashAware(e);
+    if (!r) return null;
+    const normal = r.normal?.isVector3 ? r.normal.clone().normalize() : null;
+    return { point: r.point.clone(), normal, modelId: r.modelId, snapped: false };
+  }
   if (snap) {
     const hit = await posePickSnapCast(e);
     if (hit && !verify) return hit;
@@ -5490,6 +6484,20 @@ function posePickPoints(n = 2, opts = {}) {
 window.__cooPose = {
   // pose of a model in IFC terms ({x,y,z,rot}); zero pose when unmoved
   get: (id) => ({ ...(poseRecOf(id)?.pose || POSE_ZERO) }),
+  // what an IFC export needs to place the model as shown (P19,
+  // ifc-pose-place.js): pose, shared project offset (IFC axes, m) and
+  // whether the whole model was shifted from its box (else only far
+  // root placements were rebased in the bytes, see ifc-convert.js)
+  frame: (id) => {
+    const rec = state.models.get(id);
+    if (!rec) return null;
+    const o = state.projectOffset;
+    return {
+      pose: { ...POSE_ZERO, ...(rec.pose || {}) },
+      offset: o ? { x: o.x, y: o.y, z: o.z } : null,
+      offsetApplied: !!rec.root?.userData?.__projOffsetApplied,
+    };
+  },
   set: (id, pose) => {
     const rec = poseRecOf(id);
     return rec ? applyPoseToRec(rec, { ...POSE_ZERO, ...(pose || {}) }) : null;
@@ -5573,6 +6581,9 @@ window.__cooPose = {
     const rec = poseRecOf(id);
     return rec ? applyPoseToRec(rec, { ...POSE_ZERO, ...(pose || {}) }, { persist: false }) : null;
   },
+  // Align by Pyramid: scan result of a model, and the planned move
+  pyramids: (id) => pyramidScanOf(id),
+  pyramidPlan: (id, sel) => pyramidPlan(id, sel),
 };
 
 // ============================================================
@@ -5581,6 +6592,9 @@ window.__cooPose = {
 // scene is rebased by state.projectOffset, so the bridge converts
 // on both directions. Also exposes a canvas snapshot for topic
 // creation and a selection painter for viewpoint components.
+// Values stay in SCENE axes (Y up), survey-shifted: the IFC-axes offset
+// is converted first. As of 2026-11-25 no module reads getCamera or
+// setCamera (BCF viewpoints use the scene camera directly).
 // ============================================================
 window.__cooViewer = {
   // -> { position:[x,y,z], direction:[x,y,z], up:[x,y,z] } in WORLD coords
@@ -5588,7 +6602,7 @@ window.__cooViewer = {
     const cam = world?.camera?.three;
     const controls = world?.camera?.controls;
     if (!cam) return null;
-    const off = state.projectOffset || { x: 0, y: 0, z: 0 };
+    const off = ifcToScene(state.projectOffset);
     const pos = cam.position.clone();
     const tgt = controls?.getTarget
       ? controls.getTarget(new THREE.Vector3())
@@ -5605,7 +6619,7 @@ window.__cooViewer = {
   setCamera({ position, direction, target }) {
     const controls = world?.camera?.controls;
     if (!controls || !position) return false;
-    const off = state.projectOffset || { x: 0, y: 0, z: 0 };
+    const off = ifcToScene(state.projectOffset);
     const p = [position[0] - off.x, position[1] - off.y, position[2] - off.z];
     let t;
     if (target) {
@@ -5857,7 +6871,7 @@ async function finalizeLoadedModel(model, file, options = {}) {
   try {
     window.dispatchEvent(
       new CustomEvent("qcp-engine-ready", {
-        detail: { components, world, THREE, OBC, OBF, model },
+        detail: { components, world, THREE, OBC, OBF, model, auditOverlay: auditOverlayBridge },
       }),
     );
   } catch (err) {
@@ -6261,7 +7275,7 @@ async function loadModelIntoViewer(file, loadOptions = {}) {
       });
       console.info("[IFC] worker conversion (ms):", res.timings, "parallel:", res.parallel, "cache:", res.cache);
       // offset derived by the worker from this file: the session offset now
-      adoptWorkerGeoOffset(res);
+      adoptDerivedGeoOffset(res);
       // Keep the bytes so IfcGrid axes can be extracted lazily on first
       // toggle. Cleared on the next load / model reset.
       state.ifcBytesForGrids = res.bytes && res.bytes.byteLength ? new Uint8Array(res.bytes) : null;
@@ -6383,7 +7397,8 @@ function createLoadPreview(file) {
   const camRev = state.loadCameraRevision;
   let fittedDiag = 0;
   let lastFit = 0;
-  const off = state.projectOffset;
+  // preview boxes come from web-ifc transforms: scene axes (Y up), metres
+  const off = state.projectOffset ? ifcToScene(state.projectOffset) : null;
 
   const fit = () => {
     if (!canFrame || state.loadCameraRevision !== camRev || union.isEmpty()) return;
@@ -6478,22 +7493,21 @@ function readIfcSchemaFromBytes(data) {
 // of the session, so federated shared-coordinate exports remain
 // coordinated relative to each other.
 // ------------------------------------------------------------
-// the worker rebased with the session offset, or derived one from this
-// file (first georeferenced model): the derived one becomes the session's
-function adoptWorkerGeoOffset(res) {
+// A byte rebase (worker or main thread) either used the session offset or
+// derived one from this file (first georeferenced model). A derived one
+// becomes the session's and the project's. res: { derived, offset } from
+// ifc-convert.js, offset in IFC axes and metres like state.projectOffset.
+function adoptDerivedGeoOffset(res) {
   if (!res || !res.derived || !res.offset || state.projectOffset) return;
   state.projectOffset = new THREE.Vector3(res.offset.x, res.offset.y, res.offset.z);
   window.__cooProject?.setOffset?.(state.projectOffset);
 }
 
+// Main-thread fallback (no worker): byte patch in js/webifc/ifc-convert.js,
+// then the same adoption as the worker path. Returns true when patched.
 function applyGeoOffsetInPlace(data) {
-  // byte patch in js/webifc/ifc-convert.js; this wrapper owns the session
-  // state (state.projectOffset) and the local project record
   const r = applyGeoOffsetToBytes(data, state.projectOffset || null);
-  if (r.derived && r.offset && !state.projectOffset) {
-    state.projectOffset = new THREE.Vector3(r.offset.x, r.offset.y, r.offset.z);
-    window.__cooProject?.setOffset?.(state.projectOffset);
-  }
+  adoptDerivedGeoOffset(r);
   return r.patched > 0;
 }
 
@@ -6570,6 +7584,15 @@ window.setDoubleSided = setDoubleSided;
 // of hitch as the lighting changes).
 function refreshDistanceFog() {
   if (!state.distanceFog) return;
+  if (isOrthographicCameraActive()) {
+    // no depth cue in ortho, where camera distance is arbitrary. Pushed away
+    // rather than removed: removing fog recompiles every shader on each switch.
+    const color = scene3.background?.isColor === true
+      ? scene3.background
+      : new THREE.Color(HORIZON_ORTHOGRAPHIC_BACKGROUND_COLOR);
+    scene3.fog = new THREE.Fog(color, 1e9, 2e9);
+    return;
+  }
   const box = new THREE.Box3();
   for (const [, rec] of state.models) {
     const obj = rec?.model?.object;
@@ -6603,6 +7626,7 @@ function setMaxPixelRatio(v) {
   if (Number.isFinite(n) && n > 0) state.maxPixelRatio = n;
   world.renderer.three.setPixelRatio(window.devicePixelRatio || 1); // clamped by wrap
   applySmaaForQuality();
+  refreshGhostMode(); // Auto ghost look follows Low quality (S6)
   if (state.shadows) setShadows(true); // resize + rebake the shadow map
   if (world?.renderer?.update) world.renderer.update();
   return state.maxPixelRatio;
@@ -6679,8 +7703,9 @@ function finishSectionChange() {
 
 // All currently-active clipping planes, in world space. Used to feed the
 // fragments section-fill engine via model.getClippingPlanesEvent. NOTE: we read
-// from the Clipper list, NOT world.renderer.three.clippingPlanes — OBC.Clipper
-// uses LOCAL (per-material) clipping here, so the global renderer array is empty.
+// from the Clipper list, the owner of the planes. OBC.Clipper runs in GLOBAL
+// mode here (localClippingPlanes = false): every plane cuts every scene
+// object, the plane arrows included (why P11 adds HTML handles).
 /**
  * Collects all active clipper planes for fragment clipping and section-fill generation.
  */
@@ -6757,37 +7782,34 @@ function clearSectionFill() {
 /**
  * Regenerates the solid section cap for the current clipping plane and active model.
  */
-// Returns the local IDs that should be capped by the section fill, or undefined
-// when nothing is hidden (so getSection caps the whole model — the cheap common
-// case). Mirrors refreshViewerVisibility's logic: classifier filter ∩ isolation
-// (via getVisibleExpressIDs), minus user-hidden and default-hidden. Deterministic
-// — reads app state, not the tile-based visibility set.
-async function getSectionVisibleIds() {
-  const model = state.currentModel;
-  const base = getVisibleExpressIDs(); // null = all visible
-  const userHidden = state.userHiddenExpressIDs;
-  const defaultHiddenActive =
-    !state.classifierReady && state.defaultHiddenExpressIDs.size > 0;
-
-  if (base == null && userHidden.size === 0 && !defaultHiddenActive) {
-    return undefined; // nothing hidden → cap everything
-  }
-
-  let set;
-  if (base == null) {
-    let all = [];
-    if (typeof model?.getItemsIdsWithGeometry === "function") {
-      try { all = await model.getItemsIdsWithGeometry(); } catch (e) { all = []; }
-    }
-    set = new Set(all.map(Number));
-    if (defaultHiddenActive) {
-      for (const id of state.defaultHiddenExpressIDs) set.delete(Number(id));
-    }
+// Returns the local IDs of one model that the section fill should cap, [] when
+// the model is hidden whole, or undefined when nothing of it is hidden (so
+// getSection caps the whole model, the cheap common case). Same rule as the
+// screen (visibilityFor, D63): classifier, isolation, spaces, the model's own
+// user hides. Deterministic: reads app state, not the tile-based visibility.
+async function sectionVisibleIdsOf(rec) {
+  const view = visibilityOfRec(rec);
+  if (view.hiddenAll) return [];
+  if (view.keep == null && view.hide.size === 0) return undefined; // nothing hidden: cap everything
+  let ids;
+  if (view.keep != null) {
+    ids = [...view.keep];
   } else {
-    set = new Set([...base].map(Number));
+    // need the full geometry id list to subtract the hidden ones; cached per model
+    if (!rec._geomIdsCache) {
+      try {
+        if (typeof rec.model.getItemsIdsWithGeometry === "function")
+          rec._geomIdsCache = (await rec.model.getItemsIdsWithGeometry()) || [];
+        else {
+          const cats = await rec.model.getItemsOfCategories([/^IFC/i]);
+          rec._geomIdsCache = Object.values(cats || {}).flat();
+        }
+      } catch { rec._geomIdsCache = null; }
+    }
+    if (!rec._geomIdsCache) return undefined;
+    ids = rec._geomIdsCache.map(Number);
   }
-  for (const id of userHidden) set.delete(Number(id));
-  return [...set];
+  return ids.filter((id) => !view.hide.has(Number(id)));
 }
 
 async function rebuildSectionFill() {
@@ -6814,43 +7836,14 @@ async function rebuildSectionFill() {
   const material = getSectionFillMaterial();
 
   // Cap only the items that SHOULD be visible right now. We derive this from the
-  // app's own visibility state (classifier filter ∩ isolation, minus user-hidden)
-  // rather than model.getItemsByVisibility(), because that reports tile-rendered
-  // items and lags a frame or two behind an isolate/hide — which left hidden
-  // shapes still capped. getSection(plane, ids) restricts the cut to these ids.
-  // per-model visible ids: active = full app state (classifier ∩ isolate,
-  // minus user-hidden); others = their classifier restriction minus their
-  // default-hidden spaces
+  // app's own visibility state (classifier filter, isolation, spaces, user
+  // hides, per model) rather than model.getItemsByVisibility(), because that
+  // reports tile-rendered items and lags a frame or two behind an isolate/hide
+  // — which left hidden shapes still capped. getSection(plane, ids) restricts
+  // the cut to these ids.
   async function sectionIdsFor(rec) {
-    if (rec.model === activeModel) {
-      try { return await getSectionVisibleIds(); }
-      catch (err) { console.warn("[Section fill] visibility failed:", err); return undefined; }
-    }
-    const restriction = state.classifierVisibleByModel?.get(rec.model) ?? null;
-    let ids;
-    if (restriction) {
-      ids = [...restriction];
-    } else if (rec.spacesHidden && rec.hiddenSpaceIds?.length) {
-      // need the full geometry id list to subtract the spaces; cached per model
-      if (!rec._geomIdsCache) {
-        try {
-          if (typeof rec.model.getItemsIdsWithGeometry === "function")
-            rec._geomIdsCache = (await rec.model.getItemsIdsWithGeometry()) || [];
-          else {
-            const cats = await rec.model.getItemsOfCategories([/^IFC/i]);
-            rec._geomIdsCache = Object.values(cats || {}).flat();
-          }
-        } catch { rec._geomIdsCache = null; }
-      }
-      ids = rec._geomIdsCache ? [...rec._geomIdsCache] : undefined;
-    } else {
-      return undefined; // whole model
-    }
-    if (ids && rec.spacesHidden && rec.hiddenSpaceIds?.length) {
-      const hidden = new Set(rec.hiddenSpaceIds);
-      ids = ids.filter((id) => !hidden.has(id));
-    }
-    return ids;
+    try { return await sectionVisibleIdsOf(rec); }
+    catch (err) { console.warn("[Section fill] visibility failed:", err); return undefined; }
   }
   if (token !== sectionFillToken) return;
 
@@ -7107,21 +8100,282 @@ window.__shieldViewerOverlay(document.getElementById("prop-popup"));
 // classifier, settings), the view cube is fully DEACTIVATED: dispose removes
 // its pointer listeners, so nothing under a panel can snap the camera. It is
 // recreated the moment all panels close.
+// ------------------------------------------------------------
+// Minimap (P16): one grey top picture of the main model (D100, D107),
+// taken when it loads (map on) or when the map is first turned on (D106),
+// with the camera dot and view cone drawn on top every time the view
+// renders. Sits top right under the home and rotate buttons, which widen to
+// the map's width while it shows (D99, revised 2026-12-14).
+// ------------------------------------------------------------
+const MINIMAP_PICTURE_PX = 512;
+const minimap = {
+  view: null,     // createMinimapView(), made on first use
+  picture: null,  // grey canvas (MINIMAP_PICTURE_PX square) or null
+  frame: null,    // mapFrame() of the picture, map px <-> scene X/Z
+  key: "",        // main model id + pose of the current picture
+  gen: 0,         // capture generation: a newer request drops an older one
+  timer: 0,       // debounce for retakes
+  camKey: "",     // last drawn camera pose
+};
+
+// Main model (D100): architectural, else the active one, else the first.
+function minimapMainRec() {
+  const recs = [...state.models.entries()].filter(([, r]) => r?.model);
+  const pick = recs.find(([, r]) => isArchitecturalRec(r)) ||
+    recs.find(([id]) => id === state.currentModelId) || recs[0];
+  return pick ? { id: pick[0], rec: pick[1] } : null;
+}
+
+// Picture identity: which loaded model object, where it stands. Every load
+// makes a new model object with a new serial, so a new file from the drop
+// zone always gets a new picture, even when its id repeats (same file name
+// from the cache path). A pose change retakes it too.
+const minimapModelSerial = new WeakMap();
+let minimapNextSerial = 1;
+function minimapKeyOf(main) {
+  if (!main) return "";
+  let serial = minimapModelSerial.get(main.rec.model);
+  if (!serial) { serial = minimapNextSerial++; minimapModelSerial.set(main.rec.model, serial); }
+  const m = main.rec.root?.matrixWorld?.elements || [];
+  return main.id + "#" + serial + "|" + Array.from(m, (v) => v.toFixed(4)).join(",");
+}
+
+function ensureMinimapView() {
+  if (minimap.view || !threeContainer) return minimap.view;
+  minimap.view = createMinimapView({
+    parent: threeContainer,
+    labels: () => ({
+      title: uiText("vmapTitle", "Click to move there. Drag the cone to turn."),
+      refresh: uiText("vmapRefresh", "Refresh map"),
+    }),
+    onMove: minimapMoveTo,
+    onTurn: minimapTurnTo,
+    onRefresh: () => scheduleMinimapCapture({ force: true, delay: 0 }),
+  });
+  window.__shieldViewerOverlay?.(minimap.view.element);
+  return minimap.view;
+}
+
+// Shown only with the map on, a model loaded and no right panel open; the
+// button cluster above it takes the map's width while it shows.
+function syncMinimapVisible(free) {
+  const on = state.minimapOn && state.modelLoaded && free;
+  document.querySelector(".viewer-gizmo-cluster")?.classList.toggle("viewer-gizmo-cluster--map", on);
+  if (!on && !minimap.view) return;
+  const view = ensureMinimapView();
+  if (!view) return;
+  const was = view.isVisible();
+  view.setVisible(on);
+  if (on && !was) { minimap.camKey = ""; updateMinimapMarker(); }
+}
+
+function setMinimapOn(on) {
+  state.minimapOn = !!on;
+  try { localStorage.setItem(MINIMAP_KEY, state.minimapOn ? "1" : "0"); } catch { /* private mode */ }
+  document.getElementById("v3d-btn-minimap")?.toggleAttribute("active", state.minimapOn);
+  // D106: nothing ran at load while the map was off; take the picture now
+  if (state.minimapOn) scheduleMinimapCapture({ delay: 0 });
+  syncViewerCorner();
+}
+
+// Retake on main model change or move (F11); the key skips needless work.
+function scheduleMinimapCapture({ force = false, delay = 250 } = {}) {
+  if (!state.minimapOn) return;
+  clearTimeout(minimap.timer);
+  minimap.timer = setTimeout(() => {
+    const main = minimapMainRec();
+    const key = minimapKeyOf(main);
+    // the main model was replaced (new drop, unload): never show its old
+    // picture, not even while the new model is still loading
+    if (!main || (minimap.key && key !== minimap.key)) clearMinimapPicture();
+    // a load in progress: its end fires coo-models-changed again
+    if (state.modelLoading || state.loadQueueInfo) { scheduleMinimapCapture({ force, delay: 500 }); return; }
+    if (!main) return;
+    if (!force && key === minimap.key && minimap.picture) return;
+    captureMinimapPicture(main, key).catch((err) => {
+      console.warn("[Minimap] capture failed", err);
+      ensureMinimapView()?.setNote(uiText("vmapUnavailable", "Map not available"));
+    });
+  }, delay);
+}
+
+function clearMinimapPicture() {
+  minimap.gen++;
+  minimap.picture = null;
+  minimap.frame = null;
+  minimap.key = "";
+  minimap.view?.setPicture(null);
+  minimap.view?.setMarker(null);
+}
+
+// One top render of the main model (N0 spike, 2026-12-14): the model follows
+// an orthographic camera straight above it for one fragments update (its
+// tiles load for that camera), the rest of the scene, the background and
+// clipping are off for that render, then the model follows the main camera
+// again. 8 ms on Duplex, 24 ms on a 67 MB model.
+async function captureMinimapPicture(main, key) {
+  const gen = ++minimap.gen;
+  const view = ensureMinimapView();
+  view?.setNote(uiText("vmapPreparing", "Preparing map…"));
+  const box = recSceneBox(main.rec);
+  const square = captureSquare(box ? { min: box.min, max: box.max } : null);
+  const model = main.rec.model;
+  const renderer = world?.renderer?.three;
+  if (!square || !model || !renderer) { view?.setNote(uiText("vmapUnavailable", "Map not available")); return; }
+
+  const half = square.half;
+  const cam = new THREE.OrthographicCamera(-half, half, half, -half, 0.1, (box.max.y - box.min.y) + 200);
+  cam.up.set(0, 0, -1); // project north (scene -Z) up on the map (D101)
+  cam.position.set(square.cx, box.max.y + 100, square.cz);
+  cam.lookAt(square.cx, box.min.y, square.cz);
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld();
+
+  const pixels = new Uint8Array(MINIMAP_PICTURE_PX * MINIMAP_PICTURE_PX * 4);
+  const target = new THREE.WebGLRenderTarget(MINIMAP_PICTURE_PX, MINIMAP_PICTURE_PX);
+  const hidden = [];
+  const prevBackground = scene3.background;
+  const prevClear = renderer.getClearColor(new THREE.Color());
+  const prevAlpha = renderer.getClearAlpha();
+  const prevPlanes = renderer.clippingPlanes;
+  const prevLocal = renderer.localClippingEnabled;
+  try {
+    model.useCamera?.(cam);
+    await fragments.core.update(true);
+    if (gen !== minimap.gen) return; // a newer capture took over
+    for (const ch of scene3.children) {
+      if (ch !== main.rec.root && !ch.isLight && ch.visible) { ch.visible = false; hidden.push(ch); }
+    }
+    scene3.background = null;
+    renderer.clippingPlanes = [];
+    renderer.localClippingEnabled = false; // the map never follows cuts (D102)
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    renderer.render(scene3, cam);
+    renderer.readRenderTargetPixels(target, 0, 0, MINIMAP_PICTURE_PX, MINIMAP_PICTURE_PX, pixels);
+  } finally {
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(prevClear, prevAlpha);
+    renderer.clippingPlanes = prevPlanes;
+    renderer.localClippingEnabled = prevLocal;
+    scene3.background = prevBackground;
+    for (const ch of hidden) ch.visible = true;
+    target.dispose();
+    model.useCamera?.(world.camera.three);
+    fragments.core.update(true);
+    world.renderer?.update?.();
+  }
+  if (gen !== minimap.gen) return;
+
+  // GL rows run bottom-up; the canvas wants top-down. Grey only (D107).
+  const grey = grayPixels(pixels);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = MINIMAP_PICTURE_PX;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(MINIMAP_PICTURE_PX, MINIMAP_PICTURE_PX);
+  const row = MINIMAP_PICTURE_PX * 4;
+  for (let y = 0; y < MINIMAP_PICTURE_PX; y++) {
+    img.data.set(grey.subarray((MINIMAP_PICTURE_PX - 1 - y) * row, (MINIMAP_PICTURE_PX - y) * row), y * row);
+  }
+  ctx.putImageData(img, 0, 0);
+
+  minimap.picture = canvas;
+  minimap.frame = mapFrame(square, view?.size || 160);
+  minimap.key = key;
+  minimap.camKey = "";
+  view?.setNote("");
+  view?.setPicture(canvas);
+  updateMinimapMarker();
+}
+
+// Camera dot and cone; redrawn after each render, only when the pose moved.
+function updateMinimapMarker() {
+  const view = minimap.view;
+  if (!view?.isVisible() || !minimap.frame) return;
+  const cam = world?.camera?.three;
+  if (!cam) return;
+  const dir = cam.getWorldDirection(new THREE.Vector3());
+  const ortho = !!cam.isOrthographicCamera;
+  const orthoWidth = ortho ? (cam.right - cam.left) / (cam.zoom || 1) : 0;
+  const key = [cam.position.x, cam.position.z, dir.x, dir.y, dir.z, orthoWidth, cam.fov, cam.aspect]
+    .map((v) => (+v || 0).toFixed(3)).join(",");
+  if (key === minimap.camKey) return;
+  minimap.camKey = key;
+  view.setMarker(cameraMarker({
+    pos: cam.position,
+    dir,
+    ortho,
+    orthoWidth,
+    hfovDeg: ortho ? 0 : hfovFrom(cam.fov || 60, cam.aspect || 1),
+  }, minimap.frame));
+}
+
+// Click on the map (D103): orbit target moves there at the same height and
+// distance; in walk mode the walker moves there, still looking the same way.
+function minimapMoveTo(px, py) {
+  const controls = world?.camera?.controls;
+  if (!controls || !minimap.frame) return;
+  const w = minimap.frame.toWorld(px, py);
+  const pos = controls.getPosition(new THREE.Vector3());
+  const tgt = controls.getTarget(new THREE.Vector3());
+  state.loadCameraRevision++; // a pending load fit must not undo this
+  if (state.firstPerson) {
+    const d = tgt.clone().sub(pos);
+    controls.setLookAt(w.x, pos.y, w.z, w.x + d.x, pos.y + d.y, w.z + d.z, true);
+    return;
+  }
+  controls.setLookAt(w.x + (pos.x - tgt.x), pos.y, w.z + (pos.z - tgt.z), w.x, tgt.y, w.z, true);
+}
+
+// Drag from the dot or cone (D103): the view turns around the camera to the
+// pointer; the pitch and the distance to the target stay.
+function minimapTurnTo(px, py) {
+  const controls = world?.camera?.controls;
+  if (!controls || !minimap.frame) return;
+  const pos = controls.getPosition(new THREE.Vector3());
+  const tgt = controls.getTarget(new THREE.Vector3());
+  const dot = minimap.frame.toMap(pos.x, pos.z);
+  const d = dirFromDrag(dot, { x: px, y: py });
+  if (!d) return;
+  const v = tgt.clone().sub(pos);
+  const h = Math.hypot(v.x, v.z) || v.length() || 1;
+  state.loadCameraRevision++;
+  controls.setLookAt(pos.x, pos.y, pos.z, pos.x + d.x * h, tgt.y, pos.z + d.z * h, false);
+}
+
+world.renderer?.onAfterUpdate?.add?.(() => updateMinimapMarker());
+window.addEventListener("coo-models-changed", () => scheduleMinimapCapture());
+window.addEventListener("coo-pose-changed", () => scheduleMinimapCapture());
+document.addEventListener("languageLoaded", () => minimap.view?.applyLabels());
+document.getElementById("v3d-btn-minimap")?.toggleAttribute("active", state.minimapOn);
+// later features (P14 map layer, P18 presentations) drive it through here
+window.__minimap = {
+  show: () => setMinimapOn(true),
+  hide: () => setMinimapOn(false),
+  refresh: () => scheduleMinimapCapture({ force: true, delay: 0 }),
+};
+
+// View cube and minimap follow one panel rule (P16, D105): both hide while
+// a right panel is open and in tablet mode. Since 2026-12-14 they no longer
+// share a corner (map top right, cube bottom right), so both can show.
 let gizmoSuppressed = false;
-setInterval(() => {
-  const open =
-    isTabletMode() || !!document.querySelector(".properties-popup:not(.closed)") ||
+function syncViewerCorner() {
+  const tablet = isTabletMode();
+  const panelOpen = !!document.querySelector(".properties-popup:not(.closed)") ||
     (classifierPopup && !classifierPopup.classList.contains("closed")) ||
     (settingsPopup && !settingsPopup.classList.contains("closed"));
+  syncMinimapVisible(!tablet && !panelOpen);
+  const open = tablet || panelOpen;
   if (open === gizmoSuppressed) return;
   gizmoSuppressed = open;
   if (open) {
-    try { viewCubeGizmo?.dispose?.(); } catch (e) { /* best effort */ }
-    viewCubeGizmo = null;
+    disposeViewCubeGizmo();
   } else if (state.modelLoaded) {
     initViewCubeGizmo();
   }
-}, 300);
+}
+setInterval(syncViewerCorner, 300);
 
 function initViewCubeGizmo() {
   if (viewCubeGizmo || gizmoSuppressed || isTabletMode()) return;
@@ -7143,34 +8397,58 @@ function initViewCubeGizmo() {
     viewCubeGizmo.target = controls.getTarget(new THREE.Vector3());
 
     // While interacting with the cube, suspend scene camera-controls so the
-    // two don't fight; re-enable after.
-    viewCubeGizmo.addEventListener("start", () => {
+    // two don't fight; re-enable after. The gizmo sends "start" on press, and
+    // again with animating set when an axis was clicked. A press between the
+    // dots never sends "end", so the release is watched here as well.
+    const gizmo = viewCubeGizmo;
+    gizmo.addEventListener("start", () => {
       state.loadCameraRevision++;
       controls.enabled = false;
+      gizmoAxisClick = !!gizmo.animating;
       // Re-anchor the cube's pivot to the current orbit target at the moment of
       // interaction. A stale pivot is what made axis snaps (Top, Front, …) land
       // rotated/offset once the camera had been orbited or panned: the snapped
       // position was computed about an old center, so the eye→target vector was
       // no longer axis-aligned and camera-controls derived a non-zero azimuth.
-      controls.getTarget(viewCubeGizmo.target);
+      controls.getTarget(gizmo.target);
+      if (gizmoAxisClick) return;
+
+      gizmoDragBase = {
+        from: gizmoCameraAngles(gizmo),
+        azimuth: controls.azimuthAngle,
+        polar: controls.polarAngle,
+      };
+      const release = () => {
+        document.removeEventListener("pointerup", release);
+        document.removeEventListener("pointercancel", release);
+        gizmoDragBase = null;
+        // runs after the gizmo's own pointerup, so animating is already known
+        if (!gizmo.animating) controls.enabled = true;
+      };
+      document.addEventListener("pointerup", release);
+      document.addEventListener("pointercancel", release);
     });
-    viewCubeGizmo.addEventListener("end", () => {
+    gizmo.addEventListener("end", () => {
       controls.enabled = true;
+      if (gizmo !== viewCubeGizmo || !gizmoAxisClick) return;
+      gizmoAxisClick = false;
+      finishAxisClick(gizmo);
     });
 
-    // The gizmo sets camera.position/up to face the chosen axis. Mirror that
-    // into camera-controls with an animated setLookAt so it sticks and eases.
-    viewCubeGizmo.addEventListener("change", () => {
-      const target = controls.getTarget(new THREE.Vector3());
-      const pos = camera.position;
-      controls.setLookAt(
-        pos.x,
-        pos.y,
-        pos.z,
-        target.x,
-        target.y,
-        target.z,
-        true,
+    // "change" is used for drags only, as a delta: copying the gizmo's position
+    // spins a top view whenever the pivot is off-centre. Axis animations are
+    // mirrored in the overlay pass: their "change" arrives a frame late, after
+    // camera-controls has overwritten the position.
+    gizmo.addEventListener("change", () => {
+      if (gizmo !== viewCubeGizmo || !gizmoDragBase || gizmo.animating) return;
+      const now = gizmoCameraAngles(gizmo);
+      const { from, azimuth, polar } = gizmoDragBase;
+      leaveAxisView({ nearFace: true });
+      controls.getTarget(gizmo.target);
+      controls.rotateTo(
+        azimuth + angleDelta(now.theta, from.theta),
+        polar + now.phi - from.phi,
+        false,
       );
     });
 
@@ -7183,14 +8461,16 @@ function initViewCubeGizmo() {
     const savedViewport = new THREE.Vector4();
     const savedScissor = new THREE.Vector4();
     const renderGizmoOverlay = () => {
-      if (!viewCubeGizmo) return;
+      if (!viewCubeGizmo || skipGizmoOverlay) return;
       const prevAutoClear = tr.autoClear;
       const prevScissorTest = tr.getScissorTest();
       tr.getViewport(savedViewport);
       tr.getScissor(savedScissor);
       tr.autoClear = false; // don't erase the scene that was just drawn
       try {
-        viewCubeGizmo.render();
+        const active = viewCubeGizmo;
+        active.render(); // advances an axis animation
+        if (active === viewCubeGizmo && active.animating) mirrorGizmoAnimation(active);
       } finally {
         // Restore full-canvas state so the NEXT scene render isn't confined
         // to the gizmo's corner viewport (that was the disappearing model).
@@ -7217,24 +8497,150 @@ function initViewCubeGizmo() {
 }
 
 /**
- * Recreates the ViewCube so it follows the active camera after projection
- * switches. The render callback uses the global viewCubeGizmo reference, so
- * recreating the instance is enough and remains safe across toggles.
+ * Points the ViewCube at the active camera after a projection switch. It is not
+ * rebuilt: that lost the "end" of a running animation and killed live drags.
  */
-function resetViewCubeGizmoForActiveCamera() {
+function retargetViewCubeGizmo() {
+  _loopHasPrev = false;
   if (!viewCubeGizmo) {
     initViewCubeGizmo();
     return;
   }
+  viewCubeGizmo.camera = world.camera.three;
+  viewCubeGizmo.cameraUpdate();
+}
 
+/**
+ * Removes the ViewCube without leaving navigation locked or a view half-turned.
+ */
+function disposeViewCubeGizmo() {
+  const gizmo = viewCubeGizmo;
+  if (!gizmo) return;
+  const interrupted = gizmoAxisClick;
+  const interacting = interrupted || !!gizmoDragBase;
+  viewCubeGizmo = null;
+  gizmoAxisClick = false;
+  gizmoDragBase = null;
   try {
-    viewCubeGizmo.dispose?.();
+    gizmo.dispose?.();
   } catch (err) {
     console.warn("[ViewCube] dispose failed:", err);
   }
-  viewCubeGizmo = null;
-  _loopHasPrev = false;
-  initViewCubeGizmo();
+  if (interacting) world.camera.controls.enabled = true;
+  if (interrupted) leaveAxisView(); // a tilted view is no axis view
+}
+
+/**
+ * Spherical angles of the pose the gizmo just wrote to the camera.
+ */
+function gizmoCameraAngles(gizmo) {
+  return new THREE.Spherical().setFromVector3(
+    new THREE.Vector3().subVectors(gizmo.camera.position, gizmo.target),
+  );
+}
+
+/**
+ * Turns the controls to a direction, keeping their target and distance.
+ */
+function lookFromDirection(dir) {
+  const controls = world.camera.controls;
+  const target = controls.getTarget(new THREE.Vector3());
+  const distance = controls.getPosition(new THREE.Vector3()).distanceTo(target);
+  controls.setLookAt(
+    target.x + dir.x * distance,
+    target.y + dir.y * distance,
+    target.z + dir.z * distance,
+    target.x,
+    target.y,
+    target.z,
+    false,
+  );
+}
+
+/**
+ * Copies one axis-animation frame into camera-controls.
+ */
+function mirrorGizmoAnimation(gizmo) {
+  lookFromDirection(
+    new THREE.Vector3().subVectors(gizmo.camera.position, gizmo.target).normalize(),
+  );
+}
+
+/**
+ * The gizmo reached its axis: snap exactly, then go orthographic.
+ */
+function finishAxisClick(gizmo) {
+  const [x, y, z] = nearestAxis(
+    new THREE.Vector3().subVectors(gizmo.camera.position, gizmo.target),
+  );
+  lookFromDirection({ x, y, z });
+  // "end" fires inside the render pass, and a switch renders: let it unwind
+  queueMicrotask(() => {
+    if (gizmo !== viewCubeGizmo) return;
+    world.camera.controls.update(1 / 60);
+    projectionPolicy.axisClick();
+    syncProjectionToPolicy();
+  });
+}
+
+/**
+ * A real rotate drag returns to perspective, scaled at the surface under the
+ * cursor. A press, select or sloppy click keeps the axis view exact.
+ */
+function setupAxisViewExit(canvas) {
+  const controls = world.camera.controls;
+
+  canvas.addEventListener("pointerdown", (e) => {
+    axisExitGesture = null;
+    if (projectionPolicy.mode !== "axis" || !controls.enabled) return;
+    axisExitGesture = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      moved: false,
+      rotated: false,
+      leaving: false,
+      ended: false,
+      azimuth: controls.azimuthAngle,
+      polar: controls.polarAngle,
+      pivot: null, // the orbit-pivot raycast, when it runs
+    };
+  }, { capture: true });
+
+  document.addEventListener("pointermove", (e) => {
+    const g = axisExitGesture;
+    if (!g || g.ended || e.pointerId !== g.id) return;
+    if (Math.hypot(e.clientX - g.x, e.clientY - g.y) > AXIS_EXIT_DRAG_PX) g.moved = true;
+  }, { capture: true, passive: true });
+
+  controls.addEventListener("control", () => {
+    const g = axisExitGesture;
+    if (!g || g.ended || g.leaving || projectionPolicy.mode !== "axis") return;
+    const A = controls.constructor.ACTION;
+    const rotate = A.ROTATE | A.TOUCH_ROTATE | A.TOUCH_DOLLY_ROTATE | A.TOUCH_ZOOM_ROTATE;
+    if (!(controls.currentAction & rotate)) return;
+    g.rotated = true;
+    if (!g.moved) return;
+
+    g.leaving = true;
+    let done = false;
+    const leave = (hit) => {
+      if (done) return;
+      done = true;
+      if (axisExitGesture === g) leaveAxisView({ nearFace: !hit });
+    };
+    if (!g.pivot) return leave(false);
+    g.pivot.then(leave);
+    window.setTimeout(() => leave(false), AXIS_EXIT_PIVOT_WAIT_MS);
+  });
+
+  controls.addEventListener("controlend", () => {
+    const g = axisExitGesture;
+    if (!g || g.ended) return;
+    g.ended = true;
+    if (g.rotated && !g.leaving && projectionPolicy.mode === "axis")
+      controls.rotateTo(g.azimuth, g.polar, false); // undo click jitter
+  });
 }
 
 // ── IfcGrid label scaling ─────────────────────────────────────
@@ -7276,6 +8682,7 @@ function updateGridLabelScales() {
 let viewerRenderLoopId = null;
 const _loopCamPos = new THREE.Vector3();
 const _loopCamQuat = new THREE.Quaternion();
+let _loopCamZoom = 1;
 let _loopHasPrev = false;
 /**
  * Runs the viewer render loop and updates controls, labels, gizmos, and fragments.
@@ -7299,13 +8706,15 @@ function startViewerRenderLoop() {
     const moved =
       !_loopHasPrev ||
       _loopCamPos.distanceToSquared(cam.position) > 1e-9 ||
-      _loopCamQuat.angleTo(cam.quaternion) > 1e-5;
+      _loopCamQuat.angleTo(cam.quaternion) > 1e-5 ||
+      _loopCamZoom !== cam.zoom; // ortho zoom moves nothing
     const gizmoBusy = !!viewCubeGizmo?.animating;
 
     if (!moved && !gizmoBusy) return; // idle → do nothing (no churn)
 
     _loopCamPos.copy(cam.position);
     _loopCamQuat.copy(cam.quaternion);
+    _loopCamZoom = cam.zoom;
     _loopHasPrev = true;
 
     // Sync the cube to the camera's current orientation whenever either moved.
@@ -7362,6 +8771,7 @@ function setupEnhancedCameraNavigation() {
   let orbitDownPos = { x: 0, y: 0 };
   let orbitHasSet = false;
   let orbitPoint = null;
+  setupAxisViewExit(canvas); // before the raycast listener: it creates the gesture
 
   canvas.addEventListener(
     "wheel",
@@ -7406,15 +8816,23 @@ function setupEnhancedCameraNavigation() {
       // al.) — obcCaster.castRay() alone misses Fragments geometry. Resolve the
       // hit, then immediately set the orbit pivot and draw the gizmo so the very
       // first click+drag orbits around the clicked surface.
-      raycastPointAtPointer(e)
+      const inAxisView = projectionPolicy.mode === "axis";
+      const pivot = raycastPointAtPointer(e)
         .then((hit) => {
-          if (!hit?.point) return;
+          if (!hit?.point) return false;
           orbitPoint = hit.point;
           orbitHasSet = true;
-          setAutoOrbitPoint(orbitPoint);
+          // axis view: the same point again still has to become the target,
+          // zoom-to-cursor moves it and perspective scale is matched there
+          setAutoOrbitPoint(orbitPoint, { force: inAxisView });
           showClickGizmo(orbitPoint, hit.normal);
+          return true;
         })
-        .catch((err) => console.warn("[Orbit] raycast failed:", err));
+        .catch((err) => {
+          console.warn("[Orbit] raycast failed:", err);
+          return false;
+        });
+      if (inAxisView && axisExitGesture) axisExitGesture.pivot = pivot;
     },
     { capture: true },
   );
@@ -7453,7 +8871,6 @@ const FP_KEYS = new Set(["w", "a", "s", "d", "q", "e"]);
 const fpPressed = new Set();
 let fpRafId = null;
 let fpLastT = 0;
-let fpPrevProjection = null;
 
 function fpBaseSpeed() {
   let diag = 40;
@@ -7518,9 +8935,9 @@ function setFirstPerson(on) {
   state.firstPerson = next;
   try {
     if (next) {
-      // walking needs perspective; remember what to restore on exit
-      fpPrevProjection = cam.projection?.current || null;
-      if (fpPrevProjection === "Orthographic") cam.projection.set("Perspective");
+      // walking needs perspective; the policy remembers a Settings ortho view
+      projectionPolicy.startWalk();
+      syncProjectionToPolicy();
       cam.set("FirstPerson");
       window.addEventListener("keydown", fpOnKeyDown, true);
       window.addEventListener("keyup", fpOnKeyUp, true);
@@ -7529,8 +8946,8 @@ function setFirstPerson(on) {
       setViewerStatus(uiText("vwFirstPersonWasdMove", "First-person: WASD move, Q/E down/up, Shift run, drag to look, Esc to exit."));
     } else {
       cam.set("Orbit");
-      if (fpPrevProjection === "Orthographic") cam.projection.set("Orthographic");
-      fpPrevProjection = null;
+      projectionPolicy.endWalk();
+      syncProjectionToPolicy();
       window.removeEventListener("keydown", fpOnKeyDown, true);
       window.removeEventListener("keyup", fpOnKeyUp, true);
       fpPressed.clear();
@@ -7585,6 +9002,11 @@ async function raycastPointAtPointer(e) {
     point: r.point.clone(),
     normal: r.normal?.isVector3 ? r.normal.clone().normalize() : undefined,
   });
+  // clash review: a clashed element first; elsewhere a ghost still gives a point
+  if (clashPickActive()) {
+    const r = await castClashAware(e);
+    if (r) return toHit(r);
+  }
 
   if (state.currentModel && typeof state.currentModel.raycast === "function") {
     const r = await state.currentModel.raycast({
@@ -7605,10 +9027,14 @@ async function raycastPointAtPointer(e) {
   const obc = await castWithObcRaycaster(ndc);
   if (accept(obc)) return toHit(obc);
 
-  // Manual THREE fallback.
+  // Manual THREE fallback. Fragment tiles free their CPU arrays after GPU
+  // upload, so three's raycaster can throw on them (B1): treat that as a miss.
   const ray = new THREE.Raycaster();
   ray.setFromCamera(ndc, camera);
-  const hits = ray.intersectObject(state.modelRoot, true);
+  let hits = [];
+  try {
+    hits = ray.intersectObject(state.modelRoot, true);
+  } catch { /* fragments tile without CPU arrays */ }
   for (const hit of hits) {
     if (!hit?.point?.isVector3 || isPointClipped(hit.point)) continue;
     if (!isObjectVisibleInTree(hit.object)) continue;
@@ -7618,8 +9044,13 @@ async function raycastPointAtPointer(e) {
 }
 
 /**
- * Updates the orbit target from screen coordinates when enough context is available.
+ * Moves the orbit pivot to the model point under client coordinates (wheel
+ * zoom). B1, 2026-11-26: uses the async engine raycast chain of
+ * raycastPointAtPointer(). The former synchronous three.js raycast threw on
+ * fragment tiles, whose CPU arrays fragments frees after GPU upload.
+ * Only the latest request may move the pivot; older results are dropped.
  */
+let autoOrbitRequest = 0;
 function updateAutoOrbitPointFromClient(
   clientX,
   clientY,
@@ -7630,44 +9061,21 @@ function updateAutoOrbitPointFromClient(
   if (!force && now - lastAutoOrbitRaycastAt < 120) return false;
   lastAutoOrbitRaycastAt = now;
 
-  const point = getAutoOrbitHitPoint(clientX, clientY);
-  if (!point) return false;
-  return setAutoOrbitPoint(point);
-}
-
-/**
- * Performs a manual raycast from client coordinates to find a visible orbit target.
- */
-function getAutoOrbitHitPoint(clientX, clientY) {
   const canvas = world?.renderer?.three?.domElement;
-  const camera = world?.camera?.three;
-  if (!canvas || !camera || !state.modelRoot) return null;
-
+  if (!canvas) return false;
   const rect = canvas.getBoundingClientRect();
-  if (
-    clientX < rect.left ||
-    clientX > rect.right ||
-    clientY < rect.top ||
-    clientY > rect.bottom
-  ) {
-    return null;
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
+    return false;
   }
 
-  autoOrbitPointer.set(
-    ((clientX - rect.left) / rect.width) * 2 - 1,
-    -((clientY - rect.top) / rect.height) * 2 + 1,
-  );
-  autoOrbitRaycaster.setFromCamera(autoOrbitPointer, camera);
-
-  const hits = autoOrbitRaycaster.intersectObject(state.modelRoot, true);
-  for (const hit of hits) {
-    if (!isObjectVisibleInTree(hit.object)) continue;
-    if (isPointClipped(hit.point)) continue;
-    const id = getExpressIDFromHit(hit);
-    if (id != null && !isExpressIDSelectable(id)) continue;
-    return autoOrbitHitPoint.copy(hit.point);
-  }
-  return null;
+  const request = ++autoOrbitRequest;
+  raycastPointAtPointer({ clientX, clientY })
+    .then((hit) => {
+      if (request !== autoOrbitRequest || !hit?.point) return;
+      setAutoOrbitPoint(hit.point);
+    })
+    .catch((err) => console.warn("[Orbit] wheel raycast failed:", err));
+  return true;
 }
 
 /**
@@ -7686,11 +9094,11 @@ function isObjectVisibleInTree(object) {
 /**
  * Moves the camera orbit target and visual click gizmo to a new world-space point.
  */
-function setAutoOrbitPoint(point) {
+function setAutoOrbitPoint(point, { force = false } = {}) {
   const controls = world?.camera?.controls;
   if (!point?.isVector3 || typeof controls?.setOrbitPoint !== "function")
     return false;
-  if (autoOrbitLastPoint.distanceToSquared(point) < 1e-6) return false;
+  if (!force && autoOrbitLastPoint.distanceToSquared(point) < 1e-6) return false;
   // Close-up guard: if the picked point is nearer to the camera than the
   // controls' minDistance, setting it as the orbit target makes camera-controls
   // enforce that minimum and dolly the camera backwards — the unwanted
@@ -7729,6 +9137,7 @@ function stopCameraMotion() {
 function resetCameraToInitial(smooth = false) {
   const controls = world?.camera?.controls;
   if (!controls) return;
+  leaveAxisView();
 
   const box = getModelBox();
 
@@ -7884,9 +9293,10 @@ function classifyFarModels(items, mainId, minGap = FAR_MIN_GAP) {
   return res;
 }
 
-// scene box of one registered model (fragments' own box first)
+// scene box of one registered model (fragments' own box first; it already
+// applies model.object.matrixWorld: pose and box-path offset)
 function recSceneBox(rec) {
-  if (rec?.model?.box?.isBox3 && !rec.model.box.isEmpty()) return toSceneBox(rec.model.box, rec.root);
+  if (rec?.model?.box?.isBox3 && !rec.model.box.isEmpty()) return rec.model.box.clone();
   if (rec?.root?.isObject3D) {
     const bb = new THREE.Box3().setFromObject(rec.root);
     if (!bb.isEmpty()) return bb;
@@ -7945,14 +9355,18 @@ function updateFarModels() {
 const UNIT_FACTORS = [1000, 100, 10, 0.1, 0.01, 0.001, 0.3048, 1 / 0.3048, 0.0254, 1 / 0.0254];
 // data box -> scene box under pose (IFC terms) and the parent matrix
 // (column-major 16, or null), minus the scene offset when given
+// Scene box of a model's data box under a candidate pose, "on paper".
+// sceneOff: the model's box-path offset (scene axes) or null. It is taken
+// off the data before scale and rotation, as placeModelObject does.
 function farPoseBox(dataBox, pose, parent, sceneOff) {
   const s = +pose.scale > 0 ? +pose.scale : 1;
   const a = ((+pose.rot || 0) * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
-  const tx = +pose.x || 0, ty = +pose.z || 0, tz = -(+pose.y || 0); // IFC -> scene
+  const t = ifcToScene(pose), tx = t.x, ty = t.y, tz = t.z;
+  const ox = sceneOff?.x || 0, oy = sceneOff?.y || 0, oz = sceneOff?.z || 0;
   const out = { min: { x: Infinity, y: Infinity, z: Infinity }, max: { x: -Infinity, y: -Infinity, z: -Infinity } };
   for (const X of [dataBox.min.x, dataBox.max.x]) for (const Y of [dataBox.min.y, dataBox.max.y]) for (const Z of [dataBox.min.z, dataBox.max.z]) {
     // object: T * Ry * S (three.js order), rotation about scene Y
-    let x = X * s, y = Y * s, z = Z * s;
+    let x = (X - ox) * s, y = (Y - oy) * s, z = (Z - oz) * s;
     let px = c * x + sn * z + tx, py = y + ty, pz = -sn * x + c * z + tz;
     if (parent) {
       const m = parent;
@@ -7961,7 +9375,6 @@ function farPoseBox(dataBox, pose, parent, sceneOff) {
       const qz = m[2] * px + m[6] * py + m[10] * pz + m[14];
       px = qx; py = qy; pz = qz;
     }
-    if (sceneOff) { px -= sceneOff.x; py -= sceneOff.y; pz -= sceneOff.z; }
     if (px < out.min.x) out.min.x = px; if (px > out.max.x) out.max.x = px;
     if (py < out.min.y) out.min.y = py; if (py > out.max.y) out.max.y = py;
     if (pz < out.min.z) out.min.z = pz; if (pz > out.max.z) out.max.z = pz;
@@ -8131,9 +9544,171 @@ async function computeFarFix(id) {
   return farFixSearch({
     dataBox, groupBox, mainBox, offset, map, storeyDz,
     parent: o.parent ? [...o.parent.matrixWorld.elements] : null,
-    sceneOff: state.projectOffset && rec.root?.userData?.__projOffsetApplied ? state.projectOffset : null,
+    sceneOff: rec.root?.userData?.__projOffsetApplied ? rec.root.userData.__projOffsetScene || null : null,
   });
 }
+// ---- Align by Pyramid (positioning plan Part 2) ----
+// js/webifc/coo-pyramid.js finds Pyramids in the IFC text (world, IFC axes,
+// metres). This part maps them into the scene, builds the move and checks it
+// "on paper" with the far-model rules. Bridge: __cooPose.pyramids / .pyramidPlan.
+const PYRAMID_KEYWORDS_KEY = "liteaeco.pyramidKeywords";
+const _pyramidScans = new Map(); // model id -> { key, promise }
+
+// user keyword text from Settings ("" = the default list)
+function pyramidKeywordText() {
+  try { return localStorage.getItem(PYRAMID_KEYWORDS_KEY) || ""; } catch { return ""; }
+}
+function setPyramidKeywordText(text) {
+  const list = parseKeywords(text);
+  const isDefault = list.join(",") === DEFAULT_PYRAMID_KEYWORDS.join(",");
+  try {
+    if (isDefault) localStorage.removeItem(PYRAMID_KEYWORDS_KEY);
+    else localStorage.setItem(PYRAMID_KEYWORDS_KEY, list.join(", "));
+  } catch { /* storage off: this session keeps the defaults */ }
+  _pyramidScans.clear();
+  window.dispatchEvent(new CustomEvent("coo-pyramid-keywords"));
+}
+
+// One background worker runs the scans (js/webifc/coo-pyramid.worker.js),
+// created on first use. If it cannot start, scans run on the page thread.
+const pyramidWorker = { worker: null, broken: false, seq: 0, jobs: new Map() };
+function pyramidWorkerFail(err) {
+  pyramidWorker.broken = true;
+  for (const job of pyramidWorker.jobs.values()) job.reject(err);
+  pyramidWorker.jobs.clear();
+  try { pyramidWorker.worker?.terminate(); } catch { /* gone */ }
+  pyramidWorker.worker = null;
+}
+// -> Promise of the scanPyramids() result, or null when no worker is available
+function scanPyramidsInWorker(file, opts) {
+  if (pyramidWorker.broken) return null;
+  if (!pyramidWorker.worker) {
+    try {
+      const w = new Worker(new URL("../js/webifc/coo-pyramid.worker.js", import.meta.url), { type: "module" });
+      w.onmessage = (e) => {
+        const job = pyramidWorker.jobs.get(e.data?.job);
+        if (!job) return;
+        pyramidWorker.jobs.delete(e.data.job);
+        if (e.data.ok) job.resolve({ ...e.data.result, ms: e.data.ms });
+        else job.reject(new Error(e.data.message));
+      };
+      w.onerror = (e) => pyramidWorkerFail(new Error(e?.message || "Pyramid worker failed"));
+      pyramidWorker.worker = w;
+    } catch (err) {
+      pyramidWorkerFail(err);
+      return null;
+    }
+  }
+  const job = ++pyramidWorker.seq;
+  return new Promise((resolve, reject) => {
+    pyramidWorker.jobs.set(job, { resolve, reject });
+    pyramidWorker.worker.postMessage({ job, file, ...opts });
+  });
+}
+
+// Scan of one loaded model, once per file version and keyword list.
+// -> { status: "ok" | "noifc" | "error", pyramids, farRoot, units, message }
+function pyramidScanOf(id) {
+  const rec = state.models.get(id);
+  if (!rec?.file || !/\.ifc$/i.test(rec.fileName || rec.file.name || ""))
+    return Promise.resolve({ status: "noifc", pyramids: [] });
+  const key = [rec.file.size, rec.file.lastModified, pyramidKeywordText()].join("|");
+  const hit = _pyramidScans.get(id);
+  if (hit && hit.key === key) return hit.promise;
+  const promise = (async () => {
+    const opts = { keywords: parseKeywords(pyramidKeywordText()), farLimit: LARGE_COORD_LIMIT };
+    let r = null, where = "worker";
+    const inWorker = scanPyramidsInWorker(rec.file, opts);
+    if (inWorker) {
+      try { r = await inWorker; } catch (err) {
+        if (!pyramidWorker.broken) throw err; // the file itself failed: same result on the page
+        console.warn("[Pyramid] worker unavailable, scanning on the page", err);
+      }
+    }
+    if (!r) {
+      where = "page";
+      await new Promise((res) => setTimeout(res, 0)); // let the busy state paint first
+      const t = performance.now();
+      r = scanPyramids(new TextDecoder("latin1").decode(await rec.file.arrayBuffer()), opts);
+      r.ms = Math.round(performance.now() - t);
+    }
+    console.info(`[Pyramid] ${rec.fileName}: ${r.pyramids.length} found in ${r.ms} ms (${where})` +
+      (r.pyramids.length ? " (" + r.pyramids.map((p) => `${p.name}, ${p.source}`).join("; ") + ")" : "") +
+      (r.units ? `; units: ${r.units}` : "") + (r.skipped.length ? `; ${r.skipped.length} without placement` : ""));
+    return { status: "ok", ...r };
+  })().catch((err) => {
+    console.warn("[Pyramid] scan failed for " + rec.fileName, err);
+    return { status: "error", pyramids: [], message: String(err?.message || err) };
+  });
+  _pyramidScans.set(id, { key, promise });
+  return promise;
+}
+
+// Warm-up: scan loaded models in the background shortly after they change,
+// so the position dock has its Pyramids ready. Worker only (never freezes
+// the page) and files up to PYRAMID_WARM_MAX (a larger one is scanned when
+// the dock asks, with the busy state shown). Unloaded models leave the cache.
+const PYRAMID_WARM_MAX = 200 * 1024 * 1024;
+let _pyramidWarmTimer = 0;
+window.addEventListener("coo-models-changed", () => {
+  for (const id of [..._pyramidScans.keys()]) if (!state.models.has(id)) _pyramidScans.delete(id);
+  clearTimeout(_pyramidWarmTimer);
+  _pyramidWarmTimer = setTimeout(() => {
+    if (pyramidWorker.broken) return;
+    for (const [id, rec] of state.models) if ((rec.file?.size || 0) <= PYRAMID_WARM_MAX) pyramidScanOf(id);
+  }, 1500);
+});
+
+// Where a Pyramid sits now, IFC axes in the shared (rebased) frame. The
+// file's world point loses the project offset only when the byte rebase moved
+// this file (scan.farRoot); model.object carries the pose and any box-path
+// offset, so its matrixWorld finishes the job for every case.
+function pyramidNow(rec, scan, pyramid) {
+  const off = scan.farRoot && state.projectOffset ? state.projectOffset : { x: 0, y: 0, z: 0 };
+  const data = pointIfcToScene({ x: pyramid.world.x - off.x, y: pyramid.world.y - off.y, z: pyramid.world.z - off.z });
+  rec.model.object.updateMatrixWorld(true);
+  return sceneToIfc(data.applyMatrix4(rec.model.object.matrixWorld));
+}
+
+// "On paper": does the model, under `pose`, join the target model's group
+// by the far-model rules? Uses the same box test as the suggested fixes.
+function poseLandsWith(id, pose, targetId) {
+  const rec = state.models.get(id);
+  const o = rec?.model?.object;
+  if (!o) return false;
+  o.updateMatrixWorld(true);
+  let dataBox = rec.model._bbox?.isBox3 && !rec.model._bbox.isEmpty() ? rec.model._bbox.clone() : null;
+  if (!dataBox && rec.model.box?.isBox3) dataBox = rec.model.box.clone().applyMatrix4(o.matrixWorld.clone().invert());
+  if (!dataBox) return false;
+  const sceneOff = rec.root?.userData?.__projOffsetApplied ? rec.root.userData.__projOffsetScene || null : null;
+  const moved = farPoseBox(dataBox, pose, o.parent ? [...o.parent.matrixWorld.elements] : null, sceneOff);
+  const items = [{ id, box: moved }];
+  for (const [mid, r] of state.models) {
+    if (mid === id || r.visible === false) continue;
+    const box = recSceneBox(r);
+    if (box) items.push({ id: mid, box });
+  }
+  return !classifyFarModels(items, targetId).far.has(id);
+}
+
+/**
+ * The move that puts the model's Pyramid on the target's Pyramid.
+ * sel: { pyramidId, targetId, targetPyramidId, xyOnly }
+ * -> { pose, delta, distance, dz, rotDiff, rotWarn, lands } | { error }
+ */
+async function pyramidPlan(id, sel = {}) {
+  const rec = poseRecOf(id), target = poseRecOf(sel.targetId);
+  if (!rec || !target || id === sel.targetId) return { error: "models" };
+  const [scan, tscan] = await Promise.all([pyramidScanOf(id), pyramidScanOf(sel.targetId)]);
+  const p = scan.pyramids.find((x) => x.id === sel.pyramidId);
+  const q = tscan.pyramids.find((x) => x.id === sel.targetPyramidId);
+  if (!p || !q) return { error: "pyramid" };
+  const pose = { ...POSE_ZERO, ...(rec.pose || {}) };
+  const r = pyramidPose(pose, pyramidNow(rec, scan, p), pyramidNow(target, tscan, q), { xyOnly: !!sel.xyOnly });
+  const rotDiff = angleDiff(q.xDir + (+target.pose?.rot || 0), p.xDir + pose.rot);
+  return { ...r, rotDiff, rotWarn: Math.abs(rotDiff) > PYRAMID_ROT_TOLERANCE, lands: poseLandsWith(id, r.pose, sel.targetId) };
+}
+
 function farWhyText(fix) {
   const parts = [];
   for (const k of fix.kinds) {
@@ -8296,7 +9871,7 @@ function getModelBox() {
 
   const modelBox = state.currentModel?.box;
   if (modelBox?.isBox3 && !modelBox.isEmpty())
-    return toSceneBox(modelBox, state.modelRoot);
+    return modelBox.clone(); // scene space already
   if (state.modelRoot?.isObject3D) {
     const b = new THREE.Box3().setFromObject(state.modelRoot);
     if (!b.isEmpty()) return b;
@@ -8319,8 +9894,9 @@ function getModelBox() {
 /**
  * Fits a bounding box while preserving the current camera viewing direction.
  */
-function fitBoxPreserveOrientation(box, padding = 1.08) {
+function fitBoxPreserveOrientation(box, padding = 1.08, smooth = true) {
   if (!box || box.isEmpty()) return;
+  if (isOrthographicCameraActive()) refreshOrthoSceneBounds();
   const controls = world.camera.controls;
   if (!controls) return;
 
@@ -8368,8 +9944,8 @@ function fitBoxPreserveOrientation(box, padding = 1.08) {
       dist = Math.max(dist, maxZ + (cam.near || 0.05) * 2);
       if (!Number.isFinite(dist) || dist <= 0) throw new Error("bad distance");
       const pos = c.clone().addScaledVector(fwd, -dist);
-      controls.setFocalOffset?.(0, 0, 0, true);
-      controls.setLookAt(pos.x, pos.y, pos.z, c.x, c.y, c.z, true);
+      controls.setFocalOffset?.(0, 0, 0, smooth);
+      controls.setLookAt(pos.x, pos.y, pos.z, c.x, c.y, c.z, smooth);
       return;
     }
     if (cam.isOrthographicCamera) {
@@ -8379,15 +9955,15 @@ function fitBoxPreserveOrientation(box, padding = 1.08) {
       // keep the camera well in front of the box (ortho clips by depth)
       const dist = Math.max(controls.distance || 0, maxZ * 2 + 1);
       const pos = c.clone().addScaledVector(fwd, -dist);
-      controls.setFocalOffset?.(0, 0, 0, true);
-      controls.setLookAt(pos.x, pos.y, pos.z, c.x, c.y, c.z, true);
-      if (Number.isFinite(zoom) && zoom > 0) controls.zoomTo(zoom, true);
+      controls.setFocalOffset?.(0, 0, 0, smooth);
+      controls.setLookAt(pos.x, pos.y, pos.z, c.x, c.y, c.z, smooth);
+      if (Number.isFinite(zoom) && zoom > 0) controls.zoomTo(zoom, smooth);
       return;
     }
   } catch (err) {
     console.warn("[Camera] tight fit failed, sphere fit used", err);
   }
-  controls.fitToSphere(sphere, true);
+  controls.fitToSphere(sphere, smooth);
 }
 
 // Fit to current selection if any, otherwise fit to the whole model. In both
@@ -8434,7 +10010,7 @@ async function fitToView() {
           new THREE.Vector3().copy(r.max),
         );
       if (!b.isEmpty()) {
-        union.union(toSceneBox(b, state.modelRoot));
+        union.union(b); // getBoxes: scene space already
         any = true;
       }
     }
@@ -8909,24 +10485,19 @@ function exitAreaMode() {
 }
 
 /**
- * Enables section-plane placement mode or clears an existing section plane.
+ * Arms placement of one more section plane, or disarms it when armed.
+ * Placed planes stay; they are removed with Clear sections or their handle.
  */
 function toggleSectionPlane(btn) {
   exitAutoDimensionMode();
   if (state.clipBoxActive) clearClippingBox(); // box is exclusive
 
-  if (state.userSectionPlane) {           // re-click → remove section plane only
-    deleteClipperPlane(state.userSectionPlane);
-    state.userSectionPlane = null;
-    state.sectionMode = false;
-    finishSectionChange();
-    return;
-  }
   if (state.sectionMode) {                // armed, not placed → disarm
     state.sectionMode = false;
     setActiveSectionToolButton();
     return;
   }
+  if (!canAddSectionPlane()) return;
   state.sectionMode = true;               // arm placement
   pendingSectionTool = "clip";
   setActiveSectionToolButton();
@@ -8950,6 +10521,7 @@ function createHorizontalDownSection(btn) {
     return;
   }
   if (state.clipBoxActive) clearClippingBox(); // box is exclusive
+  if (!canAddSectionPlane()) return;
 
   const box = getModelBox();
   if (!box || box.isEmpty()) {
@@ -9003,6 +10575,7 @@ function resetClassifierState({ closePanel = false } = {}) {
   state.classifierVisibleExpressIDs = null;
   state.classifierColorOverrides.clear();
   state.classifierColoredExpressIDs.clear();
+  paintOwner.release("classifier");
   state.classifierPaletteOpenKey = null;
   state.classifierModelTags.clear();
   state.defaultHiddenExpressIDs.clear();
@@ -9171,11 +10744,52 @@ window.__leftDock = {
   current: () => leftDock.key,
 };
 
+// Left docks follow the 3D view's box (.claude/left-dock-bottom-panel-plan.md):
+// they start below the top bar and any toolbar above the view (External
+// Data), and end above an open bottom panel, which keeps its full width.
+// Two CSS variables on <html> feed src/style.css .clash-nav-popup; a hidden
+// view resets them to the CSS defaults (the docks close then anyway).
+{
+  const root = document.documentElement;
+  let frame = 0;
+  const syncLeftDockFrame = () => {
+    frame = 0;
+    const b = viewerSection && !viewerSection.classList.contains("hidden") ? viewerSection.getBoundingClientRect() : null;
+    if (!b || !b.height) {
+      root.style.removeProperty("--left-dock-top");
+      root.style.removeProperty("--left-dock-bottom");
+      return;
+    }
+    root.style.setProperty("--left-dock-top", Math.max(0, Math.round(b.top)) + "px");
+    root.style.setProperty("--left-dock-bottom", Math.max(0, Math.round(window.innerHeight - b.bottom)) + "px");
+  };
+  // one measurement per frame: a resize-handle drag fires many events
+  const scheduleLeftDockFrame = () => { if (!frame) frame = requestAnimationFrame(syncLeftDockFrame); };
+  if (viewerSection && typeof ResizeObserver !== "undefined") new ResizeObserver(scheduleLeftDockFrame).observe(viewerSection);
+  window.addEventListener("resize", scheduleLeftDockFrame);
+  window.addEventListener("bottom-dock-changed", scheduleLeftDockFrame);
+  scheduleLeftDockFrame();
+}
+
+// One bottom panel under the 3D view at a time (P9 C2, D83): Attributes
+// Explorer ("explorer"), External Data ("external"), Model Insights
+// ("insights") and later Compare. A panel claims the slot before it docks;
+// the previous panel's release callback undocks it. Same core as the paint
+// owner (claim / release / current). Feature modules reach it as
+// window.__bottomDock; changes fire the `bottom-dock-changed` event.
+window.__bottomDock = createPaintOwner({
+  onChange: (owner, previous) => {
+    window.dispatchEvent(new CustomEvent("bottom-dock-changed", { detail: { owner, previous } }));
+  },
+  onError: (err, owner) => console.warn(`[bottom-dock] release of ${owner} failed`, err),
+});
+
 // ============================================================
 // SETTINGS PANEL
 // ============================================================
 // Declarative schema — add a new option by appending one entry here. Supported
-// types: 'toggle' (checkbox), 'select' (dropdown), 'swatch' (color picker).
+// types: 'toggle' (checkbox), 'select' (dropdown), 'swatch' (color picker),
+// 'range' (slider), 'info' (read-only), 'text' (free text, set on change).
 // get/set read and write live app state, so no extra wiring is needed per option.
 const SETTINGS_SCHEMA = [
   { type: "section", get label() { return uiText("vsetView", "View"); } },
@@ -9204,7 +10818,28 @@ const SETTINGS_SCHEMA = [
     get: () => state.gridVisible,
     set: (v) => setGridVisible(!!v),
   },
+  {
+    id: "minimap",
+    get label() { return uiText("vsetMinimap", "Minimap"); },
+    get hint() { return uiText("vsetMinimapHint", "Top view of the model with the camera, under the view buttons"); },
+    type: "toggle",
+    get: () => state.minimapOn,
+    set: (v) => setMinimapOn(!!v),
+  },
   { type: "section", get label() { return uiText("vsetRenderingStyle", "Rendering / Style"); } },
+  {
+    id: "daylightMode",
+    visible: isTabletMode,
+    get label() { return uiText("vsetRenderMode", "Render mode"); },
+    type: "select",
+    options: [
+      { value: "off", get label() { return uiText("v3dStandardViewer", "Standard viewer"); } },
+      { value: "real-time", get label() { return uiText("v3dDaylightRealtime", "Real-time Visualization"); } },
+      { value: "path-traced", get label() { return uiText("v3dDaylightPath", "Path-traced Visualization"); } },
+    ],
+    get: () => daylightPreview?.mode ?? "off",
+    set: setDaylightMode,
+  },
   {
     id: "modelEdges",
     get label() { return uiText("vsetModelEdges", "Model edges"); },
@@ -9241,6 +10876,14 @@ const SETTINGS_SCHEMA = [
       else clearSectionFill();
     },
   },
+  {
+    id: "auditSeeThrough",
+    get label() { return uiText("vsetAuditSeeThrough", "See-through check colours"); },
+    get hint() { return uiText("vsetAuditSeeThroughHint", "IDS and QCheck failures show through other elements. Off: solid colour on the element"); },
+    type: "toggle",
+    get: () => state.auditSeeThrough,
+    set: (v) => setAuditSeeThrough(v),
+  },
   { type: "section", get label() { return uiText("vsetLightingShading", "Lighting & Shading"); } },
   {
     id: "lightPreset",
@@ -9252,7 +10895,11 @@ const SETTINGS_SCHEMA = [
       value,
     })),
     get: () => state.lightPreset,
-    set: (v) => applyLightPreset(String(v)),
+    set: (v) => {
+      // A user choice supersedes the Soft lighting borrowed by Visualization.
+      daylightEnabledSoft = false;
+      applyLightPreset(String(v));
+    },
   },
   {
     id: "headlight",
@@ -9301,6 +10948,34 @@ const SETTINGS_SCHEMA = [
       state.sunTime = +v;
       clampSunTime();
       onSunChanged();
+    },
+  },
+  {
+    id: "daylightAutoExposure",
+    get label() { return uiText("vsetDaylightAutoExposure", "Auto exposure"); },
+    get hint() { return uiText("vsetDaylightAutoExposureHint", "Brightens dark views, such as interiors."); },
+    type: "toggle",
+    visible: () => (daylightPreview?.mode ?? "off") !== "off",
+    get: () => state.daylightAutoExposure,
+    set: value => {
+      state.daylightAutoExposure = !!value;
+      daylightPreview?.exposureChanged();
+    },
+  },
+  {
+    id: "daylightExposure",
+    get label() { return uiText("vsetDaylightExposure", "Exposure"); },
+    get hint() { return uiText("vsetDaylightExposureHint", "Brighter or darker, in camera stops."); },
+    type: "range",
+    min: -2,
+    max: 2,
+    step: 0.25,
+    visible: () => (daylightPreview?.mode ?? "off") !== "off",
+    format: (v) => (v > 0 ? "+" : "") + Number(v).toFixed(2).replace(/\.?0+$/, "") + " EV",
+    get: () => state.daylightExposure,
+    set: value => {
+      state.daylightExposure = Math.min(2, Math.max(-2, Number(value) || 0));
+      daylightPreview?.exposureChanged();
     },
   },
   {
@@ -9385,6 +11060,38 @@ const SETTINGS_SCHEMA = [
   },
   { type: "section", get label() { return uiText("vsetPerformance", "Performance"); } },
   {
+    id: "daylightPixelLimit",
+    get label() { return uiText("vsetDaylightResolution", "Path-traced resolution"); },
+    get hint() { return uiText("vsetDaylightResolutionHint", "Maximum pixels in the settled image. Smaller images refine faster."); },
+    type: "select",
+    options: [
+      { value: 640 * 360, label: "0.23 MP" },
+      { value: 960 * 600, label: "0.58 MP" },
+      { value: 1920 * 1080, label: "2.07 MP" },
+    ],
+    get: () => state.daylightPixelLimit,
+    set: value => {
+      state.daylightPixelLimit = Number(value);
+      world.renderer.needsUpdate = true;
+    },
+  },
+  {
+    id: "daylightLivePreview",
+    get label() { return uiText("vsetDaylightLivePreview", "Live preview while moving"); },
+    get hint() { return uiText("vsetDaylightLivePreviewHint", "Path-traced blocks while the camera moves."); },
+    type: "toggle",
+    get: () => state.daylightLivePreview,
+    set: value => { state.daylightLivePreview = !!value; },
+  },
+  {
+    id: "daylightProbeCache",
+    get label() { return uiText("vsetDaylightProbeCache", "Faster path tracing"); },
+    get hint() { return uiText("vsetDaylightProbeCacheHint", "Reuses baked indirect light after the first bounce. Off traces full paths."); },
+    type: "toggle",
+    get: () => state.daylightProbeCache,
+    set: value => { state.daylightProbeCache = !!value; },
+  },
+  {
     id: "renderQuality",
     get label() { return uiText("vsetRenderQuality", "Render quality"); },
     get hint() { return uiText("vsetRendersBetterOnhidpiScreens", "Renders better onHiDPI screens"); },
@@ -9396,6 +11103,23 @@ const SETTINGS_SCHEMA = [
     ],
     get: () => state.maxPixelRatio,
     set: (v) => setMaxPixelRatio(Number(v)),
+  },
+  {
+    id: "ghostLook",
+    get label() { return uiText("vsetGhostLook", "Ghost look"); },
+    get hint() { return uiText("vsetGhostLookHint", "Hidden elements in clash review and compare. Auto uses Classic on Low quality"); },
+    type: "select",
+    options: [
+      { get label() { return uiText("vsetGhostAuto", "Auto"); }, value: "auto" },
+      { get label() { return uiText("vsetGhostFast", "Fast"); }, value: "fast" },
+      { get label() { return uiText("vsetGhostClassic", "Classic (slower)"); }, value: "classic" },
+    ],
+    get: () => state.ghostLook,
+    set: (v) => {
+      state.ghostLook = ["auto", "fast", "classic"].includes(v) ? v : "auto";
+      refreshGhostMode();
+      world?.renderer?.update?.();
+    },
   },
   {
     id: "motionResolution",
@@ -9426,11 +11150,22 @@ const SETTINGS_SCHEMA = [
     get: () => state.measurePrecision,
     set: (v) => setMeasurePrecision(Number(v)),
   },
+  { type: "section", get label() { return uiText("vsetCoordination", "Coordination"); } },
+  {
+    id: "pyramidKeywords",
+    get label() { return uiText("vsetPyramidKeywords", "Pyramid keywords"); },
+    get hint() { return uiText("vsetPyramidKeywordsHint", "Names that mark a Pyramid, comma separated. Empty restores the defaults"); },
+    type: "text",
+    get: () => parseKeywords(pyramidKeywordText()).join(", "),
+    set: (v) => setPyramidKeywordText(String(v)),
+    rerender: true, // shows the cleaned list
+  },
 ];
 
 
 // Active tab persists across re-renders within a single popup session.
 let _settingsActiveTab = "options";
+let daylightSettingsOpen = false;
 
 /**
  * Builds the settings panel: a tab bar (Options / Help) with the active
@@ -9443,6 +11178,15 @@ function renderSettingsPanel() {
   const prevScroll =
     settingsPopupContent.querySelector(".settings-tab-panel")?.scrollTop ?? 0;
 
+  const heading = settingsPopup.querySelector(".properties-popup-header span");
+  heading.dataset.i18n = daylightSettingsOpen ? "v3dDaylightSettings" : "v3dSettings";
+  heading.textContent = daylightSettingsOpen ? uiText("v3dDaylightSettings", "Visualization settings") : uiText("v3dSettings", "Settings");
+  if (daylightSettingsOpen) {
+    settingsPopupContent.innerHTML = '<div class="settings-tab-panel">' + renderSettingsOptionsHtml(true) + '</div>';
+    settingsPopupContent.firstElementChild.scrollTop = prevScroll;
+    wireSettingsOptions();
+    return;
+  }
   let html = '<div class="settings-tabs" role="tablist">';
   html +=
     '<button type="button" class="settings-tab' +
@@ -9490,10 +11234,18 @@ function renderSettingsPanel() {
 /**
  * Builds the HTML body for the Options tab (preferences + controls).
  */
-function renderSettingsOptionsHtml() {
+function renderSettingsOptionsHtml(daylight = false) {
   let html = "";
   for (const opt of SETTINGS_SCHEMA) {
-    if (isTabletMode() && !["orthographicCamera", "backgroundColor", "gridVisible", "modelEdges", "sectionFill"].includes(opt.id)) continue;
+    if (daylight) {
+      // Solar time first: the sky and sun follow it (S9f).
+      if (!["sunTime", "daylightAutoExposure", "daylightExposure", "renderQuality", "motionResolution", "daylightPixelLimit", "daylightLivePreview", "daylightProbeCache"].includes(opt.id)) continue;
+    } else if (isTabletMode()) {
+      // Tablet hides the Daylight toolbar, so its live preview toggle lives here.
+      if (!["orthographicCamera", "backgroundColor", "gridVisible", "daylightMode", "daylightAutoExposure", "daylightExposure", "daylightLivePreview", "modelEdges", "sectionFill"].includes(opt.id)) continue;
+    } else {
+      if (["daylightAutoExposure", "daylightExposure", "daylightPixelLimit", "daylightLivePreview", "daylightProbeCache"].includes(opt.id)) continue;
+    }
     if (typeof opt.visible === "function" && !opt.visible()) continue;
     if (opt.type === "section") {
       html +=
@@ -9501,27 +11253,30 @@ function renderSettingsOptionsHtml() {
       continue;
     }
     const current = opt.get();
+    const previewResolution = daylight && opt.id === "renderQuality";
+    const label = previewResolution ? uiText("vsetDaylightPreviewResolution", "Real-time resolution") : opt.label;
+    const hint = previewResolution ? uiText("vsetDaylightPixelRatioHint", "Pixel-ratio limit for the interactive viewer and moving preview.") : opt.hint;
     html += '<div class="settings-row">';
     html += "<div>";
     html +=
-      '<div class="settings-row-label">' + escapeHtml(opt.label) + "</div>";
-    if (opt.hint)
+      '<div class="settings-row-label">' + escapeHtml(label) + "</div>";
+    if (hint)
       html +=
-        '<div class="settings-row-hint">' + escapeHtml(opt.hint) + "</div>";
+        '<div class="settings-row-hint">' + escapeHtml(hint) + "</div>";
     html += "</div>";
     html += '<div class="settings-row-control">';
     if (opt.type === "toggle") {
       const on = !!current;
       html +=
         '<label class="settings-check">' +
-        '<input type="checkbox" data-setting="' +
+        '<input type="checkbox" aria-label="' + escapeHtml(label) + '" data-setting="' +
         escapeHtml(opt.id) +
         '"' +
         (on ? " checked" : "") +
         ' /><span class="settings-check-box"></span></label>';
     } else if (opt.type === "select") {
       html +=
-        '<select class="settings-select" data-setting="' +
+        '<select class="settings-select" aria-label="' + escapeHtml(label) + '" data-setting="' +
         escapeHtml(opt.id) +
         '">';
       for (const o of opt.options || []) {
@@ -9532,7 +11287,7 @@ function renderSettingsOptionsHtml() {
           '"' +
           sel +
           ">" +
-          escapeHtml(o.label) +
+          escapeHtml(previewResolution ? o.value + "×" : o.label) +
           "</option>";
       }
       html += "</select>";
@@ -9553,6 +11308,10 @@ function renderSettingsOptionsHtml() {
         '" style="min-width:44px;text-align:right;">' +
         escapeHtml(fmt) +
         "</span></div>";
+    } else if (opt.type === "text") {
+      html +=
+        '<input type="text" class="settings-select" spellcheck="false" style="min-width:200px;" data-setting="' +
+        escapeHtml(opt.id) + '" value="' + escapeHtml(String(current ?? "")) + '" />';
     } else if (opt.type === "info") {
       html +=
         '<div class="settings-row-hint" style="text-align:right;max-width:220px;">' +
@@ -9593,19 +11352,30 @@ function renderSettingsOptionsHtml() {
 // discipline shared with the classifier, unload). Replaces the old
 // standalone floating panel — reuses the centered Settings modal.
 // ------------------------------------------------------------
+// Repositioned-model marker; same symbol as REPOSITIONED_MARK in
+// js/webifc/coo-position.js (feature modules and main.js share no imports).
+const REPOSITIONED_MARK = "✥"; // ✥
 function renderSettingsModelsHtml() {
   const models = window.__cooModels?.list?.() || [];
   if (!models.length) {
-    return '<p class="text-slate-400 italic text-center py-8 text-sm">' + escapeHtml(uiText("vsetNoModelsLoadedUse", "No models loaded. Use IFC Coordination to load several models.")) + '</p>';
+    return '<p class="text-slate-400 italic text-center py-8 text-sm">' + escapeHtml(uiText("vsetNoModelsLoadedUse", "No models loaded. Open models from the Loader.")) + '</p>';
   }
   const defs = [{ code: "", label: "—" }, ...(window.__cooDisciplines?.() || [])];
   // entry point to the Model position panel (replaces the old Additional
   // tools button): opening it claims the left-dock slot, which closes
   // Settings automatically
+  // P22: "Add models…" loads more files next to the loaded ones (D92)
   let html =
-    '<div class="px-3 pt-2 pb-1">' +
-    '<button type="button" data-open-position class="w-full px-2 py-1.5 rounded border border-blue-300 text-blue-700 text-xs font-semibold hover:bg-blue-50">' +
-    escapeHtml(uiText("vsetRepositionModels", "Reposition models…")) + "</button></div>";
+    '<div class="px-3 pt-2 pb-1 flex gap-2">' +
+    '<button type="button" data-add-models class="flex-1 px-2 py-1.5 rounded border border-blue-300 text-blue-700 text-xs font-semibold hover:bg-blue-50 flex items-center justify-center gap-1" title="' +
+    escapeHtml(uiText("vsetAddModelsTip", "Load more models next to the ones shown")) + '"' +
+    (_addModelsNote?.busy ? " disabled" : "") + '>' +
+    '<i data-lucide="plus" class="w-3.5 h-3.5"></i>' +
+    escapeHtml(uiText("vsetAddModels", "Add models…")) + "</button>" +
+    '<input type="file" data-add-models-input class="hidden" accept=".ifc,.frag" multiple>' +
+    '<button type="button" data-open-position class="flex-1 px-2 py-1.5 rounded border border-blue-300 text-blue-700 text-xs font-semibold hover:bg-blue-50">' +
+    escapeHtml(uiText("vsetRepositionModels", "Reposition models…")) + "</button></div>" +
+    renderAddModelsNoteHtml();
   html += '<div class="cls-models-list">';
   let far = null;
   try { far = getFarState().far; } catch { far = null; }
@@ -9637,6 +11407,10 @@ function renderSettingsModelsHtml() {
       (m.active ? " checked" : "") + ' class="accent-blue-600"></label>' +
       '<div class="flex-1 min-w-0">' +
       '<div class="font-semibold text-slate-700 truncate" title="' + escapeHtml(m.fileName) + '">' +
+      (poseIsZero(poseRecOf(m.id)?.pose)
+        ? ""
+        : '<span class="text-blue-600 mr-1" data-repositioned title="' + escapeHtml(uiText("vsetRepositioned", "Repositioned")) + '">' +
+        REPOSITIONED_MARK + "</span>") +
       escapeHtml(m.fileName) + "</div>" +
       (meta ? '<div class="text-[10px] text-slate-400">' + escapeHtml(meta) + "</div>" : "") +
       farHtml +
@@ -9652,7 +11426,60 @@ function renderSettingsModelsHtml() {
   html += "</div>";
   html +=
     '<p class="text-[11px] text-slate-400 px-2 pt-2">' + escapeHtml(uiText("vsetActiveModelFeedsAudit", "Active model feeds audit, explorer and tree. Discipline is shared with the classifier.")) + '</p>';
+  // project workbook (expected models with their positions): moved here
+  // from the Model position panel, which now only edits positions
+  html +=
+    '<div class="px-3 pt-2 pb-1">' +
+    '<button type="button" data-export-project class="w-full px-2 py-1.5 rounded border border-slate-300 text-slate-600 text-xs hover:bg-slate-50" title="' +
+    escapeHtml(uiText("vsetExportProjectConfigTip", "Project workbook: INFO, EXPECTED MODELS (with X Y Z Rotation), CONTACTS")) + '">' +
+    escapeHtml(uiText("vsetExportProjectConfig", "Export project configuration file")) + "</button></div>";
   return html;
+}
+
+// Result of the last "Add models…" (P22), kept as data so a language switch
+// or a live list refresh redraws it: { busy, count } or
+// { loaded: [names], skipped: [{ name, reason }], busyRefused }.
+let _addModelsNote = null;
+
+const ADD_SKIP_REASON_KEYS = {
+  "same-file": ["vsetAddSkipSameFile", "already loaded"],
+  "same-name": ["vsetAddSkipSameName", "unload the loaded version first"],
+  unsupported: ["vsetAddSkipUnsupported", "not a model file"],
+  failed: ["vsetAddSkipFailed", "could not be loaded"],
+};
+
+function renderAddModelsNoteHtml() {
+  const n = _addModelsNote;
+  if (!n) return "";
+  const lines = [];
+  if (n.busy) lines.push(uiText("vsetAddModelsLoading", "Adding {n} model(s)…", { n: n.count }));
+  else if (n.busyRefused) lines.push(uiText("vsetAddModelsBusy", "Wait for the current load to finish."));
+  else {
+    if (n.loaded.length) lines.push(uiText("vsetAddModelsResult", "{n} model(s) added.", { n: n.loaded.length }));
+    for (const sk of n.skipped) {
+      const [key, fallback] = ADD_SKIP_REASON_KEYS[sk.reason] || ADD_SKIP_REASON_KEYS.failed;
+      lines.push(uiText("vsetAddModelsSkipped", "Skipped {name}: {reason}", { name: sk.name, reason: uiText(key, fallback) }));
+    }
+  }
+  return '<div class="px-3 pb-1 text-[11px] text-slate-500" data-add-models-note>' +
+    lines.map((l) => "<div>" + escapeHtml(l) + "</div>").join("") + "</div>";
+}
+
+// Picked files -> addModelsToViewer; the note shows progress, then the result.
+async function addModelsFromSettings(files) {
+  const picked = Array.from(files || []);
+  if (!picked.length) return;
+  _addModelsNote = { busy: true, count: picked.length };
+  refreshOpenModelsTab();
+  let res;
+  try {
+    res = await addModelsToViewer(picked);
+  } catch (err) {
+    console.warn("[Models] add failed", err);
+    res = { loaded: [], skipped: picked.map((f) => ({ name: f.name, reason: "failed" })) };
+  }
+  _addModelsNote = res.busy ? { busyRefused: true } : { loaded: res.loaded, skipped: res.skipped };
+  refreshOpenModelsTab();
 }
 
 function fmtBytes(n) {
@@ -9664,11 +11491,27 @@ function fmtBytes(n) {
 
 function wireSettingsModels() {
   if (!settingsPopupContent) return;
+  const addInput = settingsPopupContent.querySelector("[data-add-models-input]");
+  settingsPopupContent
+    .querySelector("[data-add-models]")
+    ?.addEventListener("click", () => addInput?.click());
+  addInput?.addEventListener("change", (e) => {
+    const files = [...(e.target.files || [])];
+    e.target.value = ""; // the same file can be picked again later
+    addModelsFromSettings(files);
+  });
   settingsPopupContent
     .querySelector("[data-open-position]")
     ?.addEventListener("click", () => {
-      if (window.__cooTogglePosition) window.__cooTogglePosition();
+      // from "models": the panel shows a back button to this tab
+      if (window.__cooTogglePosition) window.__cooTogglePosition(null, { from: "models" });
       else setViewerStatus(uiText("vwPositionPanelNotAvailable", "Position panel not available."));
+    });
+  settingsPopupContent
+    .querySelector("[data-export-project]")
+    ?.addEventListener("click", () => {
+      const msg = window.__cooExportProjectConfig?.();
+      setViewerStatus(msg || uiText("vwPositionPanelNotAvailable", "Position panel not available."));
     });
   const b = window.__cooModels;
   settingsPopupContent.querySelectorAll("[data-model-row]").forEach((row) => {
@@ -9677,7 +11520,7 @@ function wireSettingsModels() {
       if (e.target.checked) b?.setActive?.(id);
     });
     row.querySelector('[data-m-act="fixpos"]')?.addEventListener("click", () => {
-      if (window.__cooTogglePosition) window.__cooTogglePosition(id);
+      if (window.__cooTogglePosition) window.__cooTogglePosition(id, { from: "models" });
       else setViewerStatus(uiText("vwPositionPanelNotAvailable", "Position panel not available."));
     });
     row.querySelector('[data-m-act="tag"]')?.addEventListener("change", (e) => {
@@ -9691,14 +11534,16 @@ function wireSettingsModels() {
         )
       ) {
         b?.unload?.(id);
+        _addModelsNote = null; // an old add result no longer matches the list
         renderSettingsPanel(); // reflect the removal
       }
     });
   });
 }
 
-// keep the Models tab live while the Settings panel is open
-window.addEventListener("coo-models-changed", () => {
+// keep the Models tab live while the Settings panel is open (model list
+// and the repositioned marker, which follows saved poses)
+function refreshOpenModelsTab() {
   if (
     _settingsActiveTab === "models" &&
     settingsPopup &&
@@ -9706,7 +11551,9 @@ window.addEventListener("coo-models-changed", () => {
   ) {
     renderSettingsPanel();
   }
-});
+}
+window.addEventListener("coo-models-changed", refreshOpenModelsTab);
+window.addEventListener("coo-pose-changed", refreshOpenModelsTab);
 
 // language switch (common.js "languageLoaded"): redraw what is on screen;
 // transient status lines simply pick up the new language on their next write
@@ -9725,8 +11572,8 @@ function renderSettingsHelpHtml() {
     ["mouse", uiText("vhelpMouseWheelClick", "Mouse wheel click"), uiText("vhelpPan", "Pan")],
     ["keyboard", "CTRL", uiText("vhelpMultiSelection", "Multi selection")],
     ["zoom-in", uiText("vhelpMouseWheel", "Mouse wheel"), uiText("vhelpZoom", "Zoom")],
-    ["scissors", uiText("vhelpSectionPlane", "Section plane"), uiText("vhelpClickFaceThenDrag", "Click face, then drag")],
-    ["vector-square", uiText("vhelpClippingBox", "Clipping box"), uiText("vhelpToggleDragFaceArrows", "Toggle, drag face arrows")],
+    ["scissors", uiText("vhelpSectionPlane", "Section plane"), uiText("vhelpClickFaceThenDrag", "Click face, then drag its dot")],
+    ["vector-square", uiText("vhelpClippingBox", "Clipping box"), uiText("vhelpToggleDragFaceArrows", "Toggle, drag face dots")],
     ["ruler", uiText("vhelpMeasure", "Measure"), uiText("vhelpClickTwoPoints", "Click two points")],
     ["hammer", uiText("vhelpAutoDimension", "Auto Dimension"), uiText("vhelpClickAFace", "Click a face")],
     ["axis-3d", uiText("vhelpAxisMeasure", "3-axis measure"), uiText("vhelpClickWallFloorCeiling", "Click a wall, floor or ceiling")],
@@ -9783,7 +11630,8 @@ function wireSettingsOptions() {
       });
       // rows whose change moves other rows' bounds/info (latitude → time)
       if (opt.rerender) el.addEventListener("change", () => renderSettingsPanel());
-    } else if (opt.type === "select") {
+    } else if (opt.type === "select" || opt.type === "text") {
+      // text: "change" fires on Enter or when the field loses focus
       el.addEventListener("change", () => {
         opt.set(el.value);
         if (opt.rerender) renderSettingsPanel();
@@ -9816,25 +11664,29 @@ function wireSettingsHelp() {
 /**
  * Shows or hides the settings panel and renders its controls on open.
  */
-function toggleSettingsPanel(btn, opts = {}) {
+function toggleSettingsPanel(opts = {}) {
   const isOpen = settingsPopup && !settingsPopup.classList.contains("closed");
   // a specific tab request re-focuses that tab even if already open
-  if (isOpen && !opts.tab) {
+  if (isOpen && !opts.tab && daylightSettingsOpen === !!opts.daylight) {
     closeSettingsPanel();
     return;
   }
   if (opts.tab) _settingsActiveTab = opts.tab;
+  daylightSettingsOpen = !!opts.daylight;
   window.__leftDock?.claim?.("settings", closeSettingsPanel);
   closePropertiesPanel();
   closeClassifierPanel();
   closeFilterPanel();
   settingsPopup?.classList.remove("closed");
-  btn?.setAttribute("active", "");
+  document.getElementById("v3d-btn-settings")?.toggleAttribute("active", !daylightSettingsOpen);
+  const daylightSettings = document.querySelector("[data-daylight-settings]");
+  daylightSettings.toggleAttribute("active", daylightSettingsOpen);
+  daylightSettings.setAttribute("aria-expanded", String(daylightSettingsOpen));
   renderSettingsPanel();
 }
 // open Settings directly on the Models tab (toolbar "Loaded models" button)
 function openModelsSettings() {
-  toggleSettingsPanel(document.getElementById("v3d-btn-settings"), { tab: "models" });
+  toggleSettingsPanel({ tab: "models" });
 }
 window.__openModelsSettings = openModelsSettings;
 
@@ -9842,6 +11694,10 @@ window.__openModelsSettings = openModelsSettings;
  * Closes the settings panel and resets its toolbar state.
  */
 function closeSettingsPanel() {
+  daylightSettingsOpen = false;
+  const daylightSettings = document.querySelector("[data-daylight-settings]");
+  daylightSettings.removeAttribute("active");
+  daylightSettings.setAttribute("aria-expanded", "false");
   settingsPopup?.classList.add("closed");
   document.getElementById("v3d-btn-settings")?.removeAttribute("active");
   window.__leftDock?.release?.("settings");
@@ -11336,6 +13192,23 @@ async function toggleClassifierModeColorsImpl(mode) {
   renderClassifierPanel();
 }
 
+// localIds that own geometry, per model (cached for the model's lifetime).
+// null when the engine cannot tell: then nothing is filtered.
+const _classifierGeometryIds = new WeakMap();
+async function getClassifierGeometryIds(model) {
+  if (_classifierGeometryIds.has(model)) return _classifierGeometryIds.get(model);
+  let ids = null;
+  if (typeof model?.getItemsIdsWithGeometry === "function") {
+    try {
+      ids = new Set((await model.getItemsIdsWithGeometry()).map(Number));
+    } catch {
+      ids = null;
+    }
+  }
+  _classifierGeometryIds.set(model, ids);
+  return ids;
+}
+
 /**
  * Rebuilds all classifier material overrides from the selected group colours.
  */
@@ -11343,119 +13216,166 @@ async function applyClassifierMaterialOverrides({ refresh = true } = {}) {
   const defaultModel = state.currentModel;
   if (!defaultModel) return;
 
-  // Any colour change invalidates in-flight / pending tile re-applies: bump the
-  // epoch and cancel the timer so a stale re-apply can never repaint after a
-  // reset (the cause of "turned off but elements stay coloured").
-  colorEpoch++;
-  if (colorReapplyTimer) {
-    window.clearTimeout(colorReapplyTimer);
-    colorReapplyTimer = null;
+  // One painter at a time (S7): any colour to show takes the paint owner,
+  // which switches the previous painter (Filter, Ext, clash, compare) off.
+  if (state.classifierColorOverrides.size > 0) {
+    await paintOwner.claim("classifier", releaseClassifierColors);
   }
 
-  // Single-writer policy with the Filter panel: whichever system colours
-  // last clears the other's paint first. (applyFilterColors calls back into
-  // this function only AFTER emptying classifierColorOverrides, so the two
-  // can never recurse.)
-  if (
-    state.classifierColorOverrides.size > 0 &&
-    state.filterColoredExpressIDs.size > 0
-  ) {
-    await clearFilterColors({ render: true });
-  }
+  const loadedModels = new Set(getLoadedFragmentModels().map((entry) => entry.model));
+  const selectedIds = new Set(state.highlightedExpressIDs);
 
-  const previouslyColouredByModel = new Map();
-  for (const token of state.classifierColoredExpressIDs) {
-    const { model, id } = parseClassifierColoredToken(token);
-    if (!model || !Number.isFinite(id)) continue;
-    if (model === defaultModel && state.highlightedExpressIDs.includes(id)) continue;
-    if (!previouslyColouredByModel.has(model)) previouslyColouredByModel.set(model, []);
-    previouslyColouredByModel.get(model).push(id);
-  }
-
-  for (const [model, ids] of previouslyColouredByModel) {
-    if (ids.length === 0) continue;
-    // Clear via resetHighlight(): on this streamed-fragments build it triggers
-    // a tile REBATCH that repaints these items in their original material,
-    // which is what actually wipes colour off already-built tiles on big
-    // models. resetColor() only strips the colour key at the data level and
-    // does NOT rebatch built tiles here, so the colour lingers — and running it
-    // first even neutralises the resetHighlight() that follows. So use
-    // resetHighlight() as the clear, falling back to resetColor() only when the
-    // engine build lacks it. (Colours are still APPLIED with setColor().)
-    if (typeof model.resetHighlight === "function") await model.resetHighlight(ids);
-    else if (typeof model.resetColor === "function") await model.resetColor(ids);
-  }
-  state.classifierColoredExpressIDs.clear();
-
+  // Wanted paint: model -> Map(localId -> colour). Later groups win
+  // (floors over classes, models over both). Unloaded models are skipped.
+  // Ids without geometry are skipped too: the engine keeps no highlight
+  // slot for them (floor relations list aggregates such as stairs), so
+  // painting them did nothing and would trip the stale-paint guard below.
+  const paintJobs = [];
   for (const group of state.classifierGroups) {
     const color = state.classifierColorOverrides.get(group.key);
     if (!color || group.ids.size === 0) continue;
     // v7: paint per model — a group's merged id set must never be applied
     // to a single model (localIds collide across models)
     const perModel = group.idsByModel
-      ? [...group.idsByModel.entries()].map(([m, s]) => [m, [...s]])
-      : [[group.model || defaultModel, [...group.ids]]];
+      ? [...group.idsByModel.entries()]
+      : [[group.model || defaultModel, group.ids]];
     for (const [model, ids] of perModel) {
-      if (!ids.length || !model) continue;
-      // Apply via highlight(), NOT setColor(). The highlight registry lives in
-      // the worker and is honoured every time a tile is (re)built, so colours
-      // SURVIVE tile streaming — items culled on zoom-in come back coloured on
-      // zoom-out, with no re-apply loop needed. setColor state does not survive
-      // tile rebuilds here (colour lost on zoom) and repeated re-issuing of it
-      // eventually corrupted the engine's colour bookkeeping ("stops working
-      // after a few zoom cycles"). This is the same mechanism the selection
-      // uses, which is why selection always survives zooming.
-      if (typeof model?.highlight === "function") {
-        await model.highlight(ids, getClassifierHighlightMaterial(color));
-      } else if (typeof model?.setColor === "function") {
-        await model.setColor(ids, new THREE.Color(color)); // legacy fallback
-      } else {
-        continue;
-      }
-      ids.forEach((id) =>
-        state.classifierColoredExpressIDs.add(makeClassifierColoredToken(model, id)),
-      );
-    } // end per-model paint
+      if (!model || !ids?.size || !loadedModels.has(model)) continue;
+      paintJobs.push([model, ids, String(color).toLowerCase()]);
+    }
   }
-
-  if (state.highlightedExpressIDs.length > 0 && typeof defaultModel.setColor === "function") {
-    await defaultModel.setColor(state.highlightedExpressIDs, selectionMaterial.color);
-    if (defaultModel.highlight) {
-      await defaultModel.highlight(state.highlightedExpressIDs, selectionMaterial);
+  const geometryIds = new Map();
+  await Promise.all([...new Set(paintJobs.map(([model]) => model))].map(async (model) => {
+    geometryIds.set(model, await getClassifierGeometryIds(model));
+  }));
+  const wanted = new Map();
+  for (const [model, ids, key] of paintJobs) {
+    const withGeometry = geometryIds.get(model);
+    let byId = wanted.get(model);
+    if (!byId) {
+      byId = new Map();
+      wanted.set(model, byId);
+    }
+    for (const id of ids) {
+      if (!withGeometry || withGeometry.has(id)) byId.set(id, key);
     }
   }
 
-  // Keep the id→colour map fresh (used to restore group colours on deselect).
-  rebuildClassifierColorIdMap();
-
-  if (refresh) {
-    updateFragments(true);
-    seedColorReapplyBaseline();
+  // Stale-paint guard: another tool (External Data, clash, compare) can
+  // reset slots the classifier painted without telling it. Before diffing
+  // a model, ask the engine which items still carry a highlight; if any
+  // classifier id is missing, repaint that model in full (old behaviour).
+  const models = new Set(wanted.keys());
+  for (const model of state.classifierColoredExpressIDs.keys()) {
+    if (loadedModels.has(model)) models.add(model);
   }
+  const fullRepaint = new Set();
+  await Promise.all([...models].map(async (model) => {
+    const painted = state.classifierColoredExpressIDs.get(model);
+    if (!painted?.size || !wanted.get(model)?.size) return; // nothing to keep
+    if (typeof model.getHighlightItemIds !== "function") {
+      fullRepaint.add(model);
+      return;
+    }
+    try {
+      const present = new Set(await model.getHighlightItemIds());
+      for (const id of painted.keys()) {
+        if (!present.has(id)) {
+          fullRepaint.add(model);
+          return;
+        }
+      }
+    } catch {
+      fullRepaint.add(model);
+    }
+  }));
+
+  // Per model: one reset for ids that lose or change colour, then one
+  // highlight per colour for ids that gain or change colour. Ids under the
+  // fallback selection paint on the active model are not reset (they keep
+  // the selection). Calls are sent without awaiting each one: one model
+  // lives on one worker and its messages run in send order (fragments
+  // 3.4.5, checked in S0), so the reset lands before the paints. Different
+  // models run in parallel.
+  const workerCalls = [];
+  for (const model of models) {
+    const painted = state.classifierColoredExpressIDs.get(model) || new Map();
+    const want = wanted.get(model) || new Map();
+    const full = fullRepaint.has(model);
+    const resetIds = [];
+    for (const [id, color] of painted) {
+      if (!full && want.get(id) === color) continue; // unchanged: keep
+      if (model === defaultModel && selectedIds.has(id)) continue;
+      resetIds.push(id);
+    }
+    const paintByColor = new Map();
+    for (const [id, color] of want) {
+      if (!full && painted.get(id) === color) continue; // unchanged: keep
+      if (!paintByColor.has(color)) paintByColor.set(color, []);
+      paintByColor.get(color).push(id);
+    }
+    // Clear via resetHighlight(): it empties the item's highlight slot and
+    // rebuilds the tiles, so the original material comes back. resetColor()
+    // is only the fallback for engine builds without it.
+    if (resetIds.length) {
+      if (typeof model.resetHighlight === "function") workerCalls.push(model.resetHighlight(resetIds));
+      else if (typeof model.resetColor === "function") workerCalls.push(model.resetColor(resetIds));
+    }
+    const kept = new Map();
+    for (const [id, color] of want) {
+      if (!full && painted.get(id) === color) kept.set(id, color);
+    }
+    for (const [color, ids] of paintByColor) {
+      // Apply via highlight() with an opaque material. The per-item highlight
+      // slot lives in the worker and is read every time a tile is (re)built,
+      // so colours survive tile streaming with no re-apply loop. (fragments
+      // 3.4.5: setColor() writes the same slot, colour only; highlight() also
+      // fixes opacity and faces, so the classifier fully replaces the look.)
+      if (typeof model.highlight === "function") {
+        workerCalls.push(model.highlight(ids, getClassifierHighlightMaterial(color)));
+      } else if (typeof model.setColor === "function") {
+        workerCalls.push(model.setColor(ids, new THREE.Color(color))); // legacy fallback
+      } else {
+        continue;
+      }
+      for (const id of ids) kept.set(id, color);
+    }
+    if (kept.size) state.classifierColoredExpressIDs.set(model, kept);
+    else state.classifierColoredExpressIDs.delete(model);
+  }
+  // Models unloaded since the last paint: their paint went with them.
+  for (const model of [...state.classifierColoredExpressIDs.keys()]) {
+    if (!loadedModels.has(model)) state.classifierColoredExpressIDs.delete(model);
+  }
+  await Promise.all(workerCalls);
+
+  // Fallback selection paint (no overlay) back on top of the classifier.
+  // highlight() alone sets the full selection material, colour included;
+  // setColor() is only for engine builds without highlight().
+  if (state.highlightedExpressIDs.length > 0) {
+    if (typeof defaultModel.highlight === "function") {
+      await defaultModel.highlight(state.highlightedExpressIDs, selectionMaterial);
+    } else if (typeof defaultModel.setColor === "function") {
+      await defaultModel.setColor(state.highlightedExpressIDs, selectionMaterial.color);
+    }
+  }
+
+  if (state.classifierColorOverrides.size === 0) paintOwner.release("classifier");
+  if (refresh) updateFragments(true);
 }
 
 /**
- * Encodes a coloured element so future multi-model support can reset colours per model.
+ * Paint-owner release (S7): another tool paints now. Classifier colours go
+ * and the panel shows them off. Runs on the classifier colour lock.
  */
-function makeClassifierColoredToken(model, id) {
-  if (model === state.currentModel) return String(id);
-  return `${getModelRuntimeId(model)}::${id}`;
-}
-
-/**
- * Decodes a coloured element token into its model and local ID.
- */
-function parseClassifierColoredToken(token) {
-  const raw = String(token);
-  if (!raw.includes("::")) {
-    return { model: state.currentModel, id: Number(raw) };
-  }
-
-  const [modelId, id] = raw.split("::");
-  const modelEntry = getLoadedFragmentModels().find(
-    (entry) => String(entry.modelId) === modelId,
-  );
-  return { model: modelEntry?.model || state.currentModel, id: Number(id) };
+function releaseClassifierColors() {
+  return withClassifierColorLock(async () => {
+    if (state.classifierColorOverrides.size === 0 && state.classifierColoredExpressIDs.size === 0) return;
+    state.classifierColorOverrides.clear();
+    state.classifierPaletteOpenKey = null;
+    await applyClassifierMaterialOverrides({ refresh: false });
+    renderClassifierPanel();
+  });
 }
 
 /**
@@ -11506,138 +13426,6 @@ function getClassifierMaterialColorForId(expressID, model = state.currentModel) 
     if (member) color = override;
   }
   return color;
-}
-
-// --- Colour re-apply on tile streaming ------------------------------------
-// Fragments stream geometry tiles based on the camera view. setColor() only
-// lands on tiles that exist at the moment it runs, so items culled at apply
-// time (typically when the camera is close to a big model) keep their ORIGINAL
-// colour and only reveal it when they stream in on zoom-out. To fix that we
-// repaint newly-streamed, colour-intended items every time the view settles.
-let colorReapplyTimer = null;
-let colorReapplyRunning = false;
-// Bumped on every colour apply/reset. A re-apply captures the epoch at start;
-// if it changes before its setColor lands, the re-apply aborts — so turning
-// colours off can never be undone by a re-apply that was already in flight.
-let colorEpoch = 0;
-
-function classifierColorsActive() {
-  return state.classifierColorOverrides.size > 0;
-}
-
-/**
- * Resets the "already painted" baseline after a fresh colour apply so the next
- * view pass re-syncs against the current view.
- */
-function seedColorReapplyBaseline() {
-  state._colorReapplyPainted = new Set();
-}
-
-/**
- * Debounced trigger — safe to call on every view/camera update.
- */
-function scheduleColorReapply() {
-  if (!classifierColorsActive() || colorReapplyRunning) return;
-  if (colorReapplyTimer) window.clearTimeout(colorReapplyTimer);
-  colorReapplyTimer = window.setTimeout(() => {
-    colorReapplyTimer = null;
-    reapplyColorsForNewlyVisible().catch((err) =>
-      console.warn("[Colour] reapply failed:", err),
-    );
-  }, 160);
-}
-
-/**
- * Paints any currently-visible, colour-intended items that aren't painted yet.
- * Runs inside the colour lock and is guarded by the epoch, so it never races
- * with (or repaints after) a toggle-off. A stable view is a no-op, so it can't
- * loop on its own force-update.
- */
-async function reapplyColorsForNewlyVisible() {
-  if (!classifierColorsActive()) return;
-  const model = state.currentModel;
-  if (typeof model?.setColor !== "function") return;
-  if (typeof model.getItemsByVisibility !== "function") return;
-
-  const colorMap = state.classifierColorIdMap;
-  if (!colorMap || colorMap.size === 0) return;
-
-  const myEpoch = colorEpoch;
-
-  let visible;
-  try {
-    visible = await model.getItemsByVisibility(true);
-  } catch {
-    return;
-  }
-  // Cancelled by a colour change during the async gap?
-  if (myEpoch !== colorEpoch || !classifierColorsActive()) return;
-  if (!Array.isArray(visible)) return;
-
-  // painted = what we painted on the PREVIOUS pass. We rebuild "current" as
-  // EXACTLY the visible-and-coloured set this pass — crucially rebuilt fresh,
-  // not unioned — so items that were culled drop out. When such an item streams
-  // back in on zoom, it is absent from `painted`, so it is repainted (this is
-  // the fix for "re-streamed elements show their original colour").
-  const painted = state._colorReapplyPainted || new Set();
-  const current = new Set();
-  const idsByColor = new Map();
-
-  for (const rawId of visible) {
-    const id = Number(rawId);
-    if (!Number.isFinite(id)) continue;
-    const color = colorMap.get(id);
-    if (!color) continue;
-    current.add(id);
-    if (painted.has(id)) continue; // already painted and still visible → skip
-    if (!idsByColor.has(color)) idsByColor.set(color, []);
-    idsByColor.get(color).push(id);
-  }
-
-  // Record the exact current visible-coloured set (drops culled items).
-  state._colorReapplyPainted = current;
-  if (idsByColor.size === 0) return; // nothing new → no update → no loop
-
-  // Serialize with apply/reset so setColor can't interleave with a reset, and
-  // re-check the epoch inside the lock as the final gate.
-  await withClassifierColorLock(async () => {
-    if (myEpoch !== colorEpoch || !classifierColorsActive()) return;
-    colorReapplyRunning = true;
-    try {
-      for (const [color, ids] of idsByColor) {
-        if (myEpoch !== colorEpoch) break; // aborted mid-loop by a colour change
-        await model.setColor(ids, new THREE.Color(color));
-        ids.forEach((id) =>
-          state.classifierColoredExpressIDs.add(
-            makeClassifierColoredToken(model, id),
-          ),
-        );
-      }
-      if (myEpoch === colorEpoch) updateFragments(true);
-    } finally {
-      colorReapplyRunning = false;
-    }
-  });
-}
-
-/**
- * Builds the authoritative { localId -> THREE.Color } map for the currently
- * active classifier colours (IFC class / level / file). Later groups win, which
- * matches getClassifierMaterialColorForId. Rebuilt whenever colours change so
- * the streaming re-apply is a cheap O(visible) lookup instead of scanning every
- * group per item.
- */
-function rebuildClassifierColorIdMap() {
-  const map = new Map();
-  const defaultModel = state.currentModel;
-  for (const group of state.classifierGroups) {
-    const override = state.classifierColorOverrides.get(group.key);
-    if (!override || !group.ids) continue;
-    if (group.model && defaultModel && group.model !== defaultModel) continue;
-    const color = new THREE.Color(override);
-    for (const id of group.ids) map.set(Number(id), color);
-  }
-  state.classifierColorIdMap = map;
 }
 
 /**
@@ -12011,6 +13799,7 @@ async function resetFilterState({ closePanel = false, repaint = true } = {}) {
     state.isolateActive = false;
     state.isolatedExpressIDs = [];
     state.isolatedByModel = null;
+    state.isolatedModel = null;
     document.getElementById("v3d-btn-isolate")?.removeAttribute("active");
     if (repaint) await refreshViewerVisibility();
   }
@@ -12056,8 +13845,9 @@ async function resetAllFilters() {
   state.isolateActive = false;
   state.isolatedExpressIDs = [];
   state.isolatedByModel = null;
+  state.isolatedModel = null;
   document.getElementById("v3d-btn-isolate")?.removeAttribute("active");
-  state.userHiddenExpressIDs.clear();
+  clearAllUserHides();
 
   // 4. Recompute visibility from the (now default) classifier restrictions.
   if (state.classifierReady) {
@@ -12353,12 +14143,9 @@ async function resetFilterPaint() {
  * overrides first so the two systems never fight over setColor.
  */
 async function applyFilterColors() {
-  // 1. Classifier colours off (single writer policy).
-  if (state.classifierColorOverrides.size > 0) {
-    state.classifierColorOverrides.clear();
-    await applyClassifierMaterialOverrides({ refresh: false });
-    renderClassifierPanel();
-  }
+  // 1. One painter at a time (S7): the previous painter (classifier, Ext,
+  //    clash, compare) switches off before the Filter paints.
+  await paintOwner.claim("filter", () => clearFilterColors({ render: true }));
   // 2. Previous paint off, so removed/changed groups don't linger.
   await resetFilterPaint();
 
@@ -12436,6 +14223,7 @@ async function clearFilterColors({ render = true } = {}) {
   await resetFilterPaint();
   state.filterColorOverrides.clear();
   state.filterColorAllActive = false;
+  paintOwner.release("filter");
   updateFragments(false);
   if (render) renderFilterPanel();
 }
@@ -12535,6 +14323,7 @@ async function isolateFilterUnion(map, prop) {
   state.isolateActive = true;
   state.isolatedByModel = map;
   state.isolatedExpressIDs = [...(map.get(state.currentModel) || [])];
+  state.isolatedModel = null; // the map carries every model
   document.getElementById("v3d-btn-isolate")?.setAttribute("active", "");
   await refreshIsolation();
   return n;
@@ -13265,6 +15054,23 @@ function showViewerPropertiesPanel() {
 }
 
 /**
+ * Drops the user hides of every model (Unhide all, Reset all filters, new
+ * file). Hides are kept per model (D61), so clearing the active set alone
+ * would leave the other models' hides in place.
+ */
+function clearAllUserHides() {
+  looseUserHidden.clear();
+  for (const rec of state.models.values()) rec.userHidden?.clear();
+}
+
+// true when the user hid something on any model (Unhide all applies)
+function anyUserHides() {
+  if (looseUserHidden.size) return true;
+  for (const rec of state.models.values()) if (rec.userHidden?.size) return true;
+  return false;
+}
+
+/**
  * Hides the currently selected elements and refreshes viewer visibility.
  */
 async function hideSelectedElements() {
@@ -13301,6 +15107,7 @@ async function isolateSelectedElements(
   state.isolateActive = true;
   state.isolatedExpressIDs = [...state.selectedExpressIDs];
   state.isolatedByModel = null;
+  state.isolatedModel = state.currentModel; // stays with this model after a switch (D62)
   btn?.setAttribute("active", "");
   await refreshIsolation();
   setViewerStatus(
@@ -13330,6 +15137,7 @@ async function deactivateIsolation(
   state.isolateActive = false;
   state.isolatedExpressIDs = [];
   state.isolatedByModel = null;
+  state.isolatedModel = null;
   if (state.filterIsolated) {
     state.filterIsolated = false;
     state.filterIsolatedProp = null;
@@ -13349,10 +15157,10 @@ async function deactivateIsolation(
  * Classifier filters and default hidden spaces remain untouched.
  */
 async function unhideAllElements() {
-  const hadManualHidden = state.userHiddenExpressIDs.size > 0;
+  const hadManualHidden = anyUserHides();
   const hadIsolation = state.isolateActive;
 
-  state.userHiddenExpressIDs.clear();
+  clearAllUserHides();
 
   if (hadIsolation) {
     await deactivateIsolation();
@@ -13392,6 +15200,9 @@ document
   .getElementById("v3d-btn-clipbox")
   ?.addEventListener("click", (e) => toggleClippingBox(e.currentTarget));
 document
+  .getElementById("v3d-btn-section-clear")
+  ?.addEventListener("click", () => clearAllSections());
+document
   .getElementById("v3d-btn-isolate")
   .addEventListener("click", (e) => toggleIsolation(e.currentTarget));
 {
@@ -13410,6 +15221,9 @@ document
 document
   .getElementById("v3d-btn-classifier")
   ?.addEventListener("click", (e) => toggleClassifierPanel(e.currentTarget));
+document
+  .getElementById("v3d-btn-minimap")
+  ?.addEventListener("click", () => setMinimapOn(!state.minimapOn));
 document
   .getElementById("v3d-btn-grids")
   ?.addEventListener("click", (e) =>
@@ -13432,17 +15246,117 @@ document
   .addEventListener("click", (e) => toggleViewerProperties(e.currentTarget));
 document
   .getElementById("v3d-btn-settings")
-  ?.addEventListener("click", (e) => toggleSettingsPanel(e.currentTarget));
+  ?.addEventListener("click", () => toggleSettingsPanel());
 
 
-// "Additional tools" flyout (stone icon): Attribute explorer, IDS Validation,
-// External Data, DXF Export. Same pattern as the section/dimension groups;
-// action buttons keep their original IDs so qcp/ext/dxf wiring stays intact.
+function syncDaylightControls() {
+  const enabled = daylightPreview.mode !== "off";
+  const toggle = document.getElementById("v3d-btn-daylight");
+  toggle.toggleAttribute("active", enabled);
+  toggle.setAttribute("aria-checked", String(enabled));
+  document.querySelector("[data-daylight-toolbar]").hidden = !enabled;
+  for (const item of document.querySelectorAll("[data-daylight-mode]")) {
+    const selected = item.dataset.daylightMode === daylightPreview.mode;
+    item.toggleAttribute("active", selected);
+    item.setAttribute("aria-pressed", String(selected));
+  }
+  const select = settingsPopupContent?.querySelector('[data-setting="daylightMode"]');
+  if (select) select.value = daylightPreview.mode;
+}
+
+// Borrow shadows, ambient occlusion and Soft lighting once per Daylight
+// session, across renderer switches. Leaving Daylight returns only what it
+// switched on.
+function setDaylightMode(mode) {
+  if (!daylightPreview || mode === daylightPreview.mode) return;
+  const priorShadows = state.shadows, priorAo = state.ambientOcclusion, priorPreset = state.lightPreset;
+  if (daylightPreview.mode === "off" && state.lightPreset === "flat") {
+    applyLightPreset("soft");
+    daylightEnabledSoft = true;
+  }
+  if (daylightPreview.mode === "off" && !state.shadows) {
+    setShadows(true);
+    daylightEnabledShadows = true;
+  }
+  if (daylightPreview.mode === "off" && !state.ambientOcclusion) {
+    daylightEnabledAo = setAmbientOcclusion(true);
+  }
+  daylightPreview.setMode(mode);
+  // Grade on or off with Visualization: tone curve via the preset, AO tint via the pipeline.
+  if (daylightGradeActive !== (mode !== "off")) {
+    daylightGradeActive = mode !== "off";
+    applyLightPreset(state.lightPreset);
+    if (state.ambientOcclusion) applyPPState();
+  }
+  if (mode === "off" && daylightEnabledShadows) setShadows(false);
+  if (mode === "off" && daylightEnabledAo) setAmbientOcclusion(false);
+  if (mode === "off" && daylightEnabledSoft) {
+    daylightEnabledSoft = false;
+    applyLightPreset("flat");
+  }
+  if (mode === "off" && daylightSettingsOpen) closeSettingsPanel();
+  if ((priorShadows !== state.shadows || priorAo !== state.ambientOcclusion || priorPreset !== state.lightPreset) && settingsPopup && !settingsPopup.classList.contains("closed")) {
+    const restoreFocus = document.activeElement?.dataset.setting === "daylightMode";
+    renderSettingsPanel();
+    if (restoreFocus) settingsPopupContent.querySelector('[data-setting="daylightMode"]')?.focus();
+  }
+  syncDaylightControls();
+}
+
+// The tools flyout owns menu state. Daylight borrows the engine only while drawing.
 (function wireToolsMenu() {
   const group = document.getElementById("v3d-tools-group");
   const button = document.getElementById("v3d-btn-tools");
   const panel = document.getElementById("v3d-tools-menu");
   if (!group || !button || !panel) return;
+
+  const daylight = createDaylightPreview({
+    world, hemiLight, sunLights: [keyLight, farShadowLight],
+    getPixelLimit: () => state.daylightPixelLimit,
+    getLivePreview: () => state.daylightLivePreview,
+    getProbeCache: () => state.daylightProbeCache,
+    // The painted sky is shown through the real-time curve; scale it to match the trace.
+    skyScale: tracedToneMapping ? TRACED_EXPOSURE / REAL_TIME_EXPOSURE : 1,
+    fillScale: tracedToneMapping ? FILL_SCALE : 1, muteLights: [headLight],
+    getExposure: () => ({ auto: state.daylightAutoExposure, ev: state.daylightExposure }),
+    scansGlazing: daylightScansGlazing,
+    clippingPlanes: getActiveClippingPlanes, shadowChanged: requestShadowBake,
+    models: () => Array.from(state.models.values(), record => record.model),
+    onFallback(error) {
+      syncDaylightControls();
+      console.warn("[Daylight]", error);
+      setViewerStatus(uiText("v3dDaylightPreviewOnly", "Ray tracing unavailable. Showing the Daylight preview."), "v3dDaylightPreviewOnly");
+    },
+    // Over the geometry budget: Daylight stays on and retries when the
+    // section box or visibility makes the scene smaller (S9e).
+    onTooLarge(mode, error) {
+      console.warn("[Daylight] scene too large", Math.round(error.bytes / 1048576), "MiB of", Math.round(error.budget / 1048576));
+      if (mode === "path-traced") setViewerStatus(uiText("v3dDaylightTooLargeTrace", "Too large to path trace. Use a section box to reduce the area."), "v3dDaylightTooLargeTrace");
+      else setViewerStatus(uiText("v3dDaylightTooLargeProbes", "Too large for baked daylight. Use a section box to reduce the area."), "v3dDaylightTooLargeProbes");
+    },
+    onError(error) {
+      console.error("[Daylight]", error);
+      setDaylightMode("off");
+      setViewerStatus(uiText("v3dDaylightFailed", "Daylight could not prepare this model."), "v3dDaylightFailed");
+    },
+  });
+  daylightPreview = daylight;
+  document.getElementById("v3d-btn-daylight").addEventListener("click", event => {
+    setDaylightMode(daylight.mode === "off" ? "real-time" : "off");
+    if (event.detail === 0) button.focus();
+  });
+  const toolbar = document.querySelector("[data-daylight-toolbar]");
+  window.__shieldViewerOverlay(toolbar);
+  toolbar.addEventListener("click", event => {
+    const action = event.target.closest("button");
+    if (!action) return;
+    closeAllViewerMenus();
+    if (action.hasAttribute("data-daylight-settings")) toggleSettingsPanel({ daylight: true });
+    else if (action.hasAttribute("data-daylight-save")) saveDaylightImage(daylight);
+    else if (action.hasAttribute("data-daylight-close")) setDaylightMode("off");
+    else setDaylightMode(action.dataset.daylightMode);
+  });
+  window.addEventListener("coo-models-changed", daylight.syncModels);
 
   const close = () => {
     group.classList.remove("open");
@@ -13473,7 +15387,7 @@ document
   });
 
   // stone button lights up while any grouped tool is active
-  const items = ["qcp-btn-explorer-dock", "qcp-btn-outliner", "ext-btn-dock"]
+  const items = ["qcp-btn-explorer-dock", "qcp-btn-outliner", "ext-btn-dock", "ins-btn-dock", "v3d-btn-daylight"]
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   const sync = () => {
@@ -13622,10 +15536,10 @@ document
   .addEventListener("click", () => resetCameraToInitial(true));
 document
   .getElementById("v3d-btn-rot-left")
-  .addEventListener("click", () => rotateView(-Math.PI / 2));
+  .addEventListener("click", () => rotateView(-Math.PI / 4));
 document
   .getElementById("v3d-btn-rot-right")
-  .addEventListener("click", () => rotateView(Math.PI / 2));
+  .addEventListener("click", () => rotateView(Math.PI / 4));
 if (propPopupClose)
   propPopupClose.addEventListener("click", () =>
     toggleViewerProperties(document.getElementById("v3d-btn-properties")),
@@ -14732,14 +16646,11 @@ if (treeModeBar) {
 /**
  * Central selection entry point that synchronizes tree, viewer, properties, and highlight state.
  */
+let selectByExpressIDSeq = 0; // newest selection; older ones skip their panel update (S3)
 function selectByExpressID(expressID, source, opts = {}) {
-  // clash inspection mode: only the two clashed elements are selectable,
-  // regardless of which UI the selection comes from
-  if (
-    expressID != null &&
-    typeof window.__clsPickGuard === "function" &&
-    !window.__clsPickGuard(state.currentModel, Number(expressID))
-  )
+  // pick guard (clash inspection: only the two clashed elements are
+  // selectable), regardless of which UI the selection comes from
+  if (expressID != null && !pickGuard.allow(state.currentModel, Number(expressID)))
     return;
   if (Array.isArray(expressID)) {
     // Bulk selection (e.g. "Select similar"): replace the whole set at once.
@@ -14759,44 +16670,14 @@ function selectByExpressID(expressID, source, opts = {}) {
   }
 
   state.selectedExpressID = state.selectedExpressIDs.at(-1) ?? null;
+  const selectSeq = ++selectByExpressIDSeq;
 
-  // notify the QCP audit explorer of the current selection. Two-stage:
-  // an immediate legacy event (localIds only, zero latency for the tree
-  // and highlight consumers), then an enriched re-dispatch adding the
-  // active model id and per-element GUIDs once resolved (External Data
-  // sync matches rows by modelId + guid, immune to cross-model localId
-  // collisions).
-  {
-    const ids = state.selectedExpressIDs.slice();
-    const activeReg = (window.__cooModels?.list?.() || []).find((m) => m.active);
-    const modelId = activeReg?.id || "";
-    const modelFileName = activeReg?.fileName || "";
-    window.dispatchEvent(new CustomEvent("qcp-selection", {
-      detail: { localIds: ids, modelId, modelFileName },
-    }));
-    if (ids.length && state.currentModel?.getItemsData) {
-      state.currentModel
-        .getItemsData(ids.map(Number), {
-          attributesDefault: false,
-          attributes: ["GlobalId", "_guid"],
-        })
-        .then((data) => {
-          if (state.selectedExpressIDs.join() !== ids.join()) return; // stale
-          const unwrap = (v) => (v && typeof v === "object" && "value" in v ? v.value : v);
-          const items = ids.map((lid, i) => ({
-            localId: Number(lid),
-            guid: String(unwrap(data?.[i]?.GlobalId) || unwrap(data?.[i]?._guid) || ""),
-          }));
-          window.dispatchEvent(new CustomEvent("qcp-selection", {
-            detail: { localIds: ids, modelId, modelFileName, items, enriched: true },
-          }));
-        })
-        .catch(() => { /* guid enrichment is best effort */ });
-    }
-  }
-
+  // Highlight first (selection S3). A model answers its worker calls in
+  // send order, so the overlay's queries go out before the GUID and
+  // property queries below, which wait until the highlight is shown.
+  let shown = Promise.resolve();
   if (state.currentModel?.highlight && state.currentModel?.resetHighlight) {
-    applyFragmentHighlight(state.selectedExpressIDs).catch((err) =>
+    shown = applyFragmentHighlight(state.selectedExpressIDs).catch((err) =>
       console.warn("[Highlight] failed:", err),
     );
   } else if (state.modelRoot) {
@@ -14833,8 +16714,55 @@ function selectByExpressID(expressID, source, opts = {}) {
       .forEach((el) => el.classList.remove("selected"));
   }
 
-  renderElementProperties(state.selectedExpressID);
-  renderViewerProperties();
+  // notify the QCP audit explorer of the current selection. Two-stage:
+  // an immediate legacy event (localIds only, zero latency for the tree
+  // and highlight consumers), then an enriched re-dispatch adding the
+  // active model id and per-element GUIDs once resolved (External Data
+  // sync matches rows by modelId + guid, immune to cross-model localId
+  // collisions).
+  const ids = state.selectedExpressIDs.slice();
+  const activeReg = (window.__cooModels?.list?.() || []).find((m) => m.active);
+  const modelId = activeReg?.id || "";
+  const modelFileName = activeReg?.fileName || "";
+  window.dispatchEvent(new CustomEvent("qcp-selection", {
+    detail: { localIds: ids, modelId, modelFileName },
+  }));
+
+  const showData = () => {
+    if (selectSeq !== selectByExpressIDSeq) return; // a newer selection owns the panels
+    if (ids.length && state.currentModel?.getItemsData) {
+      state.currentModel
+        .getItemsData(ids.map(Number), {
+          attributesDefault: false,
+          attributes: ["GlobalId", "_guid"],
+        })
+        .then((data) => {
+          if (state.selectedExpressIDs.join() !== ids.join()) return; // stale
+          const unwrap = (v) => (v && typeof v === "object" && "value" in v ? v.value : v);
+          const items = ids.map((lid, i) => ({
+            localId: Number(lid),
+            guid: String(unwrap(data?.[i]?.GlobalId) || unwrap(data?.[i]?._guid) || ""),
+          }));
+          window.dispatchEvent(new CustomEvent("qcp-selection", {
+            detail: { localIds: ids, modelId, modelFileName, items, enriched: true },
+          }));
+        })
+        .catch(() => { /* guid enrichment is best effort */ });
+    }
+    // Fill only the property panels on screen (property-load-plan.md L3).
+    // A hidden panel redraws when it opens: Structure Tree entry and the
+    // properties button / "Display properties" both render the selection.
+    // Clearing needs no query, so it always runs: the tree entry redraws
+    // only when something is selected and must not show an old element.
+    const cleared = state.selectedExpressID == null;
+    if (cleared || (treeSection && !treeSection.classList.contains("hidden")))
+      renderElementProperties(state.selectedExpressID);
+    if (cleared || (propPopup && !propPopup.classList.contains("closed")))
+      renderViewerProperties();
+  };
+  // nothing selected: no worker query, panels clear at once
+  if (ids.length) shown.then(showData);
+  else showData();
 }
 
 /**
@@ -14865,20 +16793,32 @@ async function resetSelectionColoring() {
   } catch (e) { /* owner may be disposed */ }
 }
 
+// Shows the selection of the active model. Overlay path: no model paint and
+// no fragments update. Fallback path (no draw-chunk API): paint the model.
 async function applyFragmentHighlight(expressIDs) {
   const model = state.currentModel;
   if (!model?.setColor || !model?.resetColor) return;
 
   clearHighlight();
-  await resetSelectionColoring();
+  // only does work after a fallback paint; no await otherwise, so the
+  // overlay's first worker call goes out in the caller's turn (S3)
+  if (state.highlightedExpressIDs.length) await resetSelectionColoring();
+
+  if (canUseElementOverlay(model)) {
+    await selectionOverlay.set(model, expressIDs || []);
+    return;
+  }
+  selectionOverlay.clear();
 
   if (!expressIDs || expressIDs.length === 0) {
     updateFragments(true);
     return;
   }
 
-  await model.setColor(expressIDs, selectionMaterial.color);
-  if (model.highlight) await model.highlight(expressIDs, selectionMaterial);
+  // highlight() alone sets the full selection material, colour included;
+  // setColor() is only for engine builds without highlight().
+  if (typeof model.highlight === "function") await model.highlight(expressIDs, selectionMaterial);
+  else await model.setColor(expressIDs, selectionMaterial.color);
   state.highlightedExpressIDs = [...expressIDs];
   state.highlightedModel = model; // reset happens on THIS model next time
   updateFragments(true);
@@ -14972,27 +16912,16 @@ async function refreshViewerVisibilityNow() {
   const activeModel = state.currentModel;
   if (!activeModel?.setVisible) return;
 
-  // per-model classifier restriction (v7); the ACTIVE model additionally
-  // merges isolation via getVisibleExpressIDs()
-  const activeVisibleIDs = getVisibleExpressIDs();
-  const byModel = state.classifierVisibleByModel || new Map();
-
   // model-level classifier checkboxes ("MODELS" groups)
-  const inactiveModelSet = new Set();
-  if (state.classifierReady) {
-    for (const group of state.classifierGroups) {
-      if (group.classification !== "MODELS") continue;
-      if (!state.classifierActiveKeys.has(group.key)) inactiveModelSet.add(group.model);
-    }
-  }
+  const checkedOff = modelsCheckedOff();
 
   // One deterministic pass over EVERY loaded model. No model inherits
   // per-item state left behind by a previous pass or a previous active
-  // model's class filters. Order per model:
-  //   eye off / model checkbox off  -> fully hidden
-  //   otherwise: reset -> class filter (active model only)
-  //              -> default-hidden spaces (per-model flag)
-  //              -> user-hidden ids (active model only)
+  // model's filters. What each model shows comes from visibilityFor()
+  // (D63): eye / Models checkbox, classifier, isolation, spaces and the
+  // model's own user hides (D61). Order per model:
+  //   hidden whole -> setVisible(all, false)
+  //   otherwise: reset -> keep set -> hide set
   const recs = state.models.size
     ? [...state.models.values()]
     : [{ model: activeModel, visible: true, spacesHidden: true, hiddenSpaceIds: [...state.defaultHiddenExpressIDs] }];
@@ -15001,21 +16930,15 @@ async function refreshViewerVisibilityNow() {
   await Promise.all(recs.map(async (rec) => {
     const m = rec.model;
     if (!m || typeof m.setVisible !== "function") return;
-    const isActive = m === activeModel;
+    const view = visibilityOfRec(rec, checkedOff);
 
-    if (!rec.visible || inactiveModelSet.has(m)) {
+    if (view.hiddenAll) {
       _visAtRegister.delete(m); // no longer the registration state
       await m.setVisible(undefined, false);
       return;
     }
 
-    let restriction = isActive ? activeVisibleIDs : byModel.get(m) ?? null;
-    // filter isolation across models: every other model keeps only its
-    // share (none = fully hidden while the isolation is on)
-    if (!isActive && state.isolateActive && state.isolatedByModel instanceof Map) {
-      const iso = state.isolatedByModel.get(m) || new Set();
-      restriction = restriction ? new Set([...restriction].filter((id) => iso.has(id))) : iso;
-    }
+    const restriction = view.keep;
     // a filter that keeps MOST elements (IFCSPACE off by default): hide
     // only the elements it drops, instead of hiding everything and showing
     // hundreds of thousands back. Universe = the model's geometry ids.
@@ -15036,10 +16959,7 @@ async function refreshViewerVisibilityNow() {
     if (regKey !== undefined) {
       _visAtRegister.delete(m);
       if (restriction == null || hideOnly) {
-        const target = [...(hideOnly || [])];
-        if (rec.spacesHidden && rec.hiddenSpaceIds?.length) target.push(...rec.hiddenSpaceIds);
-        else if (isActive && !state.classifierReady && state.defaultHiddenExpressIDs.size > 0) target.push(...state.defaultHiddenExpressIDs);
-        if (isActive && state.userHiddenExpressIDs.size > 0) target.push(...state.userHiddenExpressIDs);
+        const target = [...(hideOnly || []), ...view.hide];
         if ((await visibilityKey(m, target)) === regKey) return;
       }
     }
@@ -15056,16 +16976,8 @@ async function refreshViewerVisibilityNow() {
       }
     }
 
-    if (rec.spacesHidden && rec.hiddenSpaceIds?.length) {
-      await m.setVisible(rec.hiddenSpaceIds, false);
-    } else if (isActive && !state.classifierReady && state.defaultHiddenExpressIDs.size > 0) {
-      // pre-classifier fallback (first seconds after load)
-      await m.setVisible([...state.defaultHiddenExpressIDs], false);
-    }
-
-    if (isActive && state.userHiddenExpressIDs.size > 0) {
-      await m.setVisible([...state.userHiddenExpressIDs], false);
-    }
+    // default-hidden spaces and the user's hides on this model
+    if (view.hide.size > 0) await m.setVisible([...view.hide], false);
   }));
 
   updateFragments(true);
@@ -15113,37 +17025,66 @@ async function hideInactiveModelGroups() {
   }
 }
 
+// Models whose Models-group checkbox is off in the classifier.
+function modelsCheckedOff() {
+  const off = new Set();
+  if (!state.classifierReady) return off;
+  for (const group of state.classifierGroups) {
+    if (group.classification !== "MODELS") continue;
+    if (!state.classifierActiveKeys.has(group.key)) off.add(group.model);
+  }
+  return off;
+}
+
 /**
- * Returns the set of express IDs currently allowed by visibility restrictions.
+ * Reads the live viewer state of one model into the input of
+ * visibilityFor() (src/visibility-core.js). rec may be a stand-in
+ * ({ model, visible, spacesHidden, hiddenSpaceIds }) when no model record
+ * exists yet. checkedOff: modelsCheckedOff(), passed in by loops.
+ */
+function visibilityInputOf(rec, checkedOff = modelsCheckedOff()) {
+  const m = rec.model;
+  const isActive = m === state.currentModel;
+  // v7: the classifier restriction is PER MODEL. The legacy single field
+  // is a snapshot of the model active at the last apply: fallback only.
+  const classifier =
+    state.classifierVisibleByModel instanceof Map && state.currentModel
+      ? state.classifierVisibleByModel.get(m) ?? null
+      : isActive ? state.classifierVisibleExpressIDs ?? null : null;
+  const isoMap = state.isolateActive && state.isolatedByModel instanceof Map ? state.isolatedByModel : null;
+  // toolbar isolation belongs to the model it was made in (D62)
+  const isoOwner = state.isolatedModel ?? state.currentModel;
+  const toolbarIsolation =
+    state.isolateActive && !isoMap && isoOwner === m ? state.isolatedExpressIDs : null;
+  let spaceIds = null;
+  if (rec.spacesHidden && rec.hiddenSpaceIds?.length) spaceIds = rec.hiddenSpaceIds;
+  else if (isActive && !state.classifierReady && state.defaultHiddenExpressIDs.size > 0)
+    spaceIds = state.defaultHiddenExpressIDs; // pre-classifier fallback (first seconds after load)
+  return {
+    shown: rec.visible !== false && !checkedOff.has(m),
+    classifier,
+    filterIsolation: isoMap ? isoMap.get(m) || new Set() : null,
+    toolbarIsolation,
+    spaceIds,
+    userHidden: rec.userHidden ?? (isActive ? state.userHiddenExpressIDs : null),
+  };
+}
+
+// What the viewer shows of one model: { hiddenAll, keep, hide } (D63).
+function visibilityOfRec(rec, checkedOff) {
+  return visibilityFor(visibilityInputOf(rec, checkedOff));
+}
+
+/**
+ * Returns the set of express IDs of the ACTIVE model allowed by the
+ * classifier and isolation (null = no restriction). User hides and
+ * default-hidden spaces are not in it; callers check those apart.
  */
 function getVisibleExpressIDs() {
-  let visibleIDs = null;
-
-  // v7: the classifier restriction is PER MODEL — always read the entry for
-  // the model that is active NOW. The legacy field is a frozen snapshot of
-  // whichever model was active when the classifier last applied, which made
-  // every cross-model pick validate ids against the wrong model's set.
-  const classifierSet =
-    state.classifierVisibleByModel instanceof Map && state.currentModel
-      ? state.classifierVisibleByModel.get(state.currentModel) ?? null
-      : state.classifierVisibleExpressIDs;
-  if (classifierSet instanceof Set) {
-    visibleIDs = new Set(classifierSet);
-  }
-
-  const isoByModel = state.isolateActive && state.isolatedByModel instanceof Map ? state.isolatedByModel : null;
-  if (isoByModel) {
-    // filter isolation across models: this model's share (may be empty)
-    const isolated = isoByModel.get(state.currentModel) || new Set();
-    visibleIDs = visibleIDs
-      ? new Set([...visibleIDs].filter((id) => isolated.has(id)))
-      : new Set(isolated);
-  } else if (state.isolateActive && state.isolatedExpressIDs.length > 0) {
-    const isolated = new Set(state.isolatedExpressIDs);
-    visibleIDs = visibleIDs
-      ? new Set([...visibleIDs].filter((id) => isolated.has(id)))
-      : isolated;
-  }
+  const rec = state.models.get(state.currentModelId) ||
+    { model: state.currentModel, visible: true, spacesHidden: false, hiddenSpaceIds: [] };
+  // eye / Models checkbox are not part of this answer (as before)
+  let visibleIDs = visibilityFor({ ...visibilityInputOf(rec, new Set()), shown: true }).keep;
 
   if (
     !state.classifierReady &&
@@ -15162,12 +17103,9 @@ function getVisibleExpressIDs() {
  * Checks whether an express ID can be selected under current visibility restrictions.
  */
 function isExpressIDSelectable(expressID) {
-  // clash inspection mode: only the two clashed elements are selectable,
-  // everything ghosted around them is inert (cls-panel installs the guard)
-  if (
-    typeof window.__clsPickGuard === "function" &&
-    !window.__clsPickGuard(state.currentModel, Number(expressID))
-  )
+  // pick guard (clash inspection: only the two clashed elements are
+  // selectable, everything ghosted around them is inert; cls-panel registers it)
+  if (!pickGuard.allow(state.currentModel, Number(expressID)))
     return false;
   if (
     state.userHiddenExpressIDs.has(expressID) ||
@@ -15258,6 +17196,7 @@ function renderViewerProperties() {
   const primary = state.selectedExpressID;
 
   if (!primary) {
+    claimPropHost(propPopupContent); // a pending element render must not land after this
     propPopupContent.innerHTML =
       '<p class="text-slate-400 italic text-center py-8">' + escapeHtml(uiText("vpropNoSelection", "No selection")) + '</p>';
     return;
@@ -15266,8 +17205,8 @@ function renderViewerProperties() {
   syncPropPanelTabs();
   renderElementProperties(primary, propPopupContent, {
     tab: state.propPanelTab,
-  }).then(() => {
-    if (ids.length <= 1) return;
+  }).then((wrote) => {
+    if (!wrote || ids.length <= 1) return; // stale render: a newer one adds its own note
     const note = document.createElement("div");
     note.className = "mb-3 text-[11px] font-semibold text-slate-500";
     note.textContent = uiText("vwSelectedShowing", "{n} selected. Showing #{id}.", { n: ids.length, id: primary });
@@ -15357,11 +17296,27 @@ function unwrapValue(v) {
   return v;
 }
 
+// Newest render request per property host (property-load-plan.md L2).
+// A slower, older answer must not overwrite a newer pick or a cleared panel.
+const propHostRequest = new WeakMap(); // host element -> request number
+
+/**
+ * Marks a new render request for a property host and returns its number.
+ */
+function claimPropHost(host) {
+  const request = (propHostRequest.get(host) || 0) + 1;
+  propHostRequest.set(host, request);
+  return request;
+}
+
 /**
  * Loads and renders property data for one selected element into the provided host element.
+ * Resolves true when this call wrote the host, false when a newer request owns it.
  */
 async function renderElementProperties(expressID, host = treePropContent, opts = {}) {
-  if (!host) return;
+  if (!host) return false;
+  const request = claimPropHost(host);
+  const isCurrent = () => propHostRequest.get(host) === request;
 
   // tab: "properties" (attributes + psets), "quantities" (Qto/BaseQuantities),
   // or "all" (everything). The structure-inspector pane defaults to its own
@@ -15393,18 +17348,19 @@ async function renderElementProperties(expressID, host = treePropContent, opts =
       '<p class="text-sm">' + escapeHtml(uiText("vpropSelectAnElementIn", "Select an element in the Structure Tree.")) + '</p>' +
       "</div>";
     if (window.lucide) window.lucide.createIcons();
-    return;
+    return true;
   }
 
   host.innerHTML =
     '<p class="text-slate-400 italic text-center py-8">' + escapeHtml(uiText("vpropLoadingProperties", "Loading properties…")) + '</p>';
 
   try {
-    const data = await collectElementProperties(state.currentModel, expressID);
+    const data = await getElementPropertiesCached(state.currentModel, expressID);
+    if (!isCurrent()) return false; // a newer pick or a cleared panel owns this host
     if (!data) {
       host.innerHTML =
         '<p class="text-slate-400 italic text-center py-8">' + escapeHtml(uiText("vpropElementDataNotAvailable", "Element data not available")) + '</p>';
-      return;
+      return true;
     }
 
     let html = "";
@@ -15414,9 +17370,12 @@ async function renderElementProperties(expressID, host = treePropContent, opts =
       '<div class="prop-meta-class">' + escapeHtml(data.className) + "</div>";
     if (data.name)
       html += '<div class="prop-meta-name">' + escapeHtml(data.name) + "</div>";
+    // GUID line carries a label so users know what the code is.
     if (data.globalId)
       html +=
-        '<div class="prop-meta-guid">' + escapeHtml(data.globalId) + "</div>";
+        '<div class="prop-meta-guid">' +
+        escapeHtml(uiText("vpropGuidLabel", "GUID:")) + " " +
+        escapeHtml(data.globalId) + "</div>";
     html += "</div>";
 
     let body = "";
@@ -15456,10 +17415,13 @@ async function renderElementProperties(expressID, host = treePropContent, opts =
         if (section) section.classList.toggle("collapsed");
       });
     });
+    return true;
   } catch (err) {
     console.error("renderElementProperties failed:", err);
+    if (!isCurrent()) return false; // an old failure must not replace newer content
     host.innerHTML =
       '<p class="text-red-500 italic text-center py-4">' + escapeHtml(uiText("vpropFailedToLoadProperties", "Failed to load properties")) + '</p>';
+    return true;
   }
 }
 
@@ -15503,6 +17465,48 @@ function renderPropGroupHtml(title, propsObj) {
   html += "</div></div>";
   return html;
 }
+
+// Shared property data per model (property-load-plan.md L1). The Explorer
+// pane, the Selected Properties popup and the Properties/Quantities tabs all
+// read the same element, so one worker query serves them. The promise is
+// stored, so two panels asking at once share one in-flight query.
+// Keyed by the model object: a reloaded or re-saved model is a new object
+// and starts empty. Callers only read the returned data, never mutate it.
+const PROP_CACHE_MAX = 32; // elements kept per model (decision P1)
+let propDataCache = new WeakMap(); // model -> Map<expressID, Promise<data|null>>
+
+/**
+ * Returns the property data of one element, from the shared cache when present.
+ */
+function getElementPropertiesCached(model, expressID) {
+  let perModel = propDataCache.get(model);
+  if (!perModel) {
+    perModel = new Map();
+    propDataCache.set(model, perModel);
+  }
+  const key = Number(expressID);
+  const hit = perModel.get(key);
+  if (hit) {
+    // refresh recency: Map order is insertion order, oldest first
+    perModel.delete(key);
+    perModel.set(key, hit);
+    return hit;
+  }
+  const pending = collectElementProperties(model, expressID);
+  perModel.set(key, pending);
+  // a failed query is not kept, so the next pick retries
+  pending.catch(() => {
+    if (perModel.get(key) === pending) perModel.delete(key);
+  });
+  while (perModel.size > PROP_CACHE_MAX)
+    perModel.delete(perModel.keys().next().value);
+  return pending;
+}
+
+// Model list changed (load, unload, reload): drop all cached property data.
+window.addEventListener("coo-models-changed", () => {
+  propDataCache = new WeakMap();
+});
 
 /**
  * Collects direct and property-set data for an element from IFC model APIs.
@@ -15872,11 +17876,8 @@ function setupPicking() {
 async function handleDoubleClickFit(e) {
   const hit = await raycastElementAtPointer(e);
   if (hit?.id == null) return; // only fit when a real object was double-clicked
-  if (
-    typeof window.__clsPickGuard === "function" &&
-    !window.__clsPickGuard(state.currentModel, Number(hit.id))
-  )
-    return; // clash mode: ghosted elements neither select nor steal the camera
+  if (!pickGuard.allow(state.currentModel, Number(hit.id)))
+    return; // guarded (clash mode): ghosted elements neither select nor steal the camera
   if (!state.selectedExpressIDs.some((id) => String(id) === String(hit.id))) {
     selectByExpressID(hit.id, "3d");
   }
@@ -16030,6 +18031,9 @@ function ensureViewerContextMenu() {
     <button type="button" role="menuitem" data-action="section-plane" data-requires-hitpoint="true">
       <span data-i18n="vctxSectionPlaneHere">${escapeHtml(uiText("vctxSectionPlaneHere", "Section plane here"))}</span>
     </button>
+    <button type="button" role="menuitem" data-action="clear-sections">
+      <span data-i18n="vctxClearAllSections">${escapeHtml(uiText("vctxClearAllSections", "Clear all section planes"))}</span>
+    </button>
     <div class="viewer-context-menu-separator" role="separator"></div>
     <button type="button" role="menuitem" data-action="unhide">
       <span data-i18n="vctxUnhideAll">${escapeHtml(uiText("vctxUnhideAll", "Unhide all elements"))}</span>
@@ -16072,8 +18076,9 @@ async function handleViewerContextMenu(e) {
 
   const hasSelection = state.selectedExpressIDs.length > 0;
   const hasHitPoint = !!viewerContextHit?.point?.isVector3;
-  const canUnhide = state.userHiddenExpressIDs.size > 0 || state.isolateActive;
-  if (!hasSelection && !canUnhide && !hasHitPoint) return;
+  const canUnhide = anyUserHides() || state.isolateActive;
+  // with a cut active the menu also opens on empty space (Clear all)
+  if (!hasSelection && !canUnhide && !hasHitPoint && !hasSectionCut()) return;
 
   updateViewerContextMenuState();
   showViewerContextMenu(e.clientX, e.clientY);
@@ -16085,7 +18090,7 @@ async function handleViewerContextMenu(e) {
 function updateViewerContextMenuState() {
   const menu = viewerContextMenu || ensureViewerContextMenu();
   const hasSelection = state.selectedExpressIDs.length > 0;
-  const canUnhide = state.userHiddenExpressIDs.size > 0 || state.isolateActive;
+  const canUnhide = anyUserHides() || state.isolateActive;
 
   menu.querySelectorAll("button[data-requires-selection='true']").forEach(
     (button) => {
@@ -16102,6 +18107,9 @@ function updateViewerContextMenuState() {
 
   const unhideButton = menu.querySelector("button[data-action='unhide']");
   if (unhideButton) unhideButton.disabled = !canUnhide;
+
+  const clearSectionsButton = menu.querySelector("button[data-action='clear-sections']");
+  if (clearSectionsButton) clearSectionsButton.disabled = !hasSectionCut();
 }
 
 /**
@@ -16126,6 +18134,9 @@ async function handleViewerContextMenuAction(action) {
       break;
     case "section-plane":
       placeSectionPlaneFromContextHit();
+      break;
+    case "clear-sections":
+      clearAllSections();
       break;
     case "unhide":
       await unhideAllElements();
@@ -16161,9 +18172,8 @@ async function selectSameLevel() {
 }
 
 /**
- * Places a section plane at the right-clicked face, oriented to that face.
- * Placement sets state.userSectionPlane (via clipper.onAfterCreate), which
- * activates the bottom-toolbar section button so the user can toggle it off.
+ * Adds a section plane at the right-clicked face, oriented to that face.
+ * clipper.onAfterCreate tracks it in state.userSectionPlanes and reports it.
  */
 function placeSectionPlaneFromContextHit() {
   const hit = viewerContextHit;
@@ -16173,7 +18183,6 @@ function placeSectionPlaneFromContextHit() {
   }
   const normal = getHitWorldNormal(hit.hit || hit);
   placeSectionPlane(hit.point.clone(), normal);
-  setViewerStatus(uiText("vwSectionPlanePlacedToggle", "Section plane placed. Toggle the Section tool to remove it."));
 }
 
 /**
@@ -16263,6 +18272,40 @@ function hideViewerContextMenu() {
  * is often the INVISIBLE clipped surface. In that case raycastAll is used and
  * the nearest unclipped hit wins.
  */
+// While a pick guard is active (clash review: only the clashed elements are
+// pickable), every visible model returns ALL hits along the ray; cls-pick
+// keeps the nearest hit that the guards allow and no plane clips. Callers
+// skip their generic fallbacks meanwhile: those would find the ghost in
+// front again. (Name kept from P2; the guard is shared since P9 C3.)
+function clashPickActive() {
+  return pickGuard.active();
+}
+async function castClashAware(e) {
+  const canvas = world?.renderer?.three?.domElement;
+  const camera = world?.camera?.three;
+  if (!canvas || !camera) return null;
+  const mouse = pointerToScreenPoint(e);
+  // all models cast at once (selection S1); candidates keep model order
+  const casts = [];
+  for (const [modelId, rec] of state.models) {
+    const model = rec?.model;
+    // a model hidden whole by the clash view (setSceneHidden) still answers raycasts
+    if (!rec.visible || model?.object?.visible === false || typeof model?.raycastAll !== "function") continue;
+    casts.push(
+      Promise.resolve()
+        .then(() => model.raycastAll({ camera, mouse, dom: canvas }))
+        .then((hits) => ({ modelId, model, hits }))
+        .catch(() => null), // one model failing must not block the others
+    );
+  }
+  const candidates = (await Promise.all(casts)).filter(Boolean);
+  return nearestAllowedHit(candidates, {
+    allow: (model, localId) => pickGuard.allow(model, localId),
+    isClipped: (hit) => !hit.point?.isVector3 || isPointClippedByAny(hit.point),
+    distanceOf: (hit) => hit.point.distanceTo(camera.position),
+  });
+}
+
 const RAYCAST_ALL_CAP = 50;
 async function raycastModelRespectingClips(model, castArgs) {
   if (!model) return null;
@@ -16316,6 +18359,7 @@ async function raycastElementAtPointer(e) {
       hit: result,
     };
   };
+  if (clashPickActive()) return normalize(await castClashAware(e));
 
   if (state.currentModel && typeof state.currentModel.raycast === "function") {
     const result = await raycastModelRespectingClips(state.currentModel, {
@@ -16375,6 +18419,12 @@ async function raycastElementAtPointer(e) {
  */
 async function handlePick(e) {
   if (!state.modelRoot) return;
+  if (clashPickActive()) {
+    // nothing pickable under the cursor: the selection stays as it is
+    const hit = await castClashAware(e);
+    if (hit) processRaycastResult(hit, e);
+    return;
+  }
 
   const canvas = world.renderer.three.domElement;
   const ndc = pointerToNDC(e, canvas);
@@ -16393,22 +18443,36 @@ async function handlePick(e) {
       : state.currentModel && typeof state.currentModel.raycast === "function"
         ? [[state.currentModelId, { model: state.currentModel }]]
         : [];
-    let best = null;
-    for (const [mid, rec] of recs) {
-      try {
-        const r = await raycastModelRespectingClips(rec.model, {
+    // all models cast at once (selection S1). Results are compared in
+    // model order, so on equal distance the first model still wins.
+    const results = await Promise.all(recs.map(([, rec]) =>
+      Promise.resolve()
+        .then(() => raycastModelRespectingClips(rec.model, {
           camera: world.camera.three,
           mouse: screenPoint,
           dom: canvas,
-        });
-        if (!r) continue;
-        const d = r.point?.isVector3
-          ? r.point.distanceTo(world.camera.three.position)
-          : Infinity;
-        if (!best || d < best.d) best = { r: { ...r, modelId: mid }, d };
-      } catch { /* per-model raycast failure: try the rest */ }
-    }
+        }))
+        .catch(() => null), // per-model raycast failure: try the rest
+    ));
+    let best = null;
+    results.forEach((r, i) => {
+      if (!r) return;
+      const d = r.point?.isVector3
+        ? r.point.distanceTo(world.camera.three.position)
+        : Infinity;
+      if (!best || d < best.d) best = { r: { ...r, modelId: recs[i][0] }, d };
+    });
     if (best && processRaycastResult(best.r, e)) return;
+    // True miss (selection S2): every visible model answered and none hit.
+    // The manager, OBC and three.js fallbacks cast the same models again
+    // and find nothing either, so clear now. A hit that was rejected (not
+    // selectable) still goes through the fallbacks, as before.
+    const allCast = state.models.size > 0 &&
+      [...state.models.values()].every((r) => !r.visible || r.model?.raycast);
+    if (!best && allCast) {
+      clearSelectionOnMiss();
+      return;
+    }
   }
 
   if (
@@ -16491,8 +18555,7 @@ function handleManualPick(e, ndc) {
     hits = ray.intersectObjects(roots, true);
   } catch { /* fragments v3 meshes can crash three's raycaster */ }
   if (hits.length === 0) {
-    if (!state.measureMode && !state.sectionMode && !state.autoDimensionMode && !state.axisMeasureMode && !state.areaMode)
-      selectByExpressID(null, "3d");
+    clearSelectionOnMiss();
     return false;
   }
 
@@ -16507,9 +18570,14 @@ function handleManualPick(e, ndc) {
       return true;
     }
   }
+  clearSelectionOnMiss();
+  return false;
+}
+
+// A click on nothing clears the selection, except in the picking tools.
+function clearSelectionOnMiss() {
   if (!state.measureMode && !state.sectionMode && !state.autoDimensionMode && !state.axisMeasureMode && !state.areaMode)
     selectByExpressID(null, "3d");
-  return false;
 }
 
 /**
@@ -16682,23 +18750,44 @@ function disposeObject(object) {
 }
 
 /**
- * Creates a section plane at a picked point and aligns it to the picked surface normal.
+ * Adds a section plane at a picked point, aligned to the picked surface
+ * normal. Earlier planes stay; refused at SECTION_PLANE_CAP.
  */
 function placeSectionPlane(point, normal = new THREE.Vector3(0, 1, 0)) {
   if (!point?.isVector3) return;
+  if (state.clipBoxActive) clearClippingBox(); // box is exclusive
+  if (!canAddSectionPlane()) {
+    state.sectionMode = false;
+    setActiveSectionToolButton();
+    return;
+  }
   const outward = normal?.isVector3 ? normal.clone() : new THREE.Vector3(0, 1, 0);
   if (outward.lengthSq() < 1e-8) outward.set(0, 1, 0);
   outward.normalize();
   const planeNormal = outward.clone().negate();
   const placePoint = point.clone().addScaledVector(outward, state.sectionPlaceOffset);
 
-  if (state.userSectionPlane) {           // replace prior clip plane, keep horizontal
-    deleteClipperPlane(state.userSectionPlane);
-    state.userSectionPlane = null;
-  }
   pendingSectionTool = "clip";
   clipper.createFromNormalAndCoplanarPoint(world, planeNormal, placePoint);
   state.sectionMode = false;
+}
+
+/**
+ * True while any cut is applied (section planes, horizontal or box).
+ */
+function hasSectionCut() {
+  return state.clipBoxActive || !!state.horizontalPlane || state.userSectionPlanes.length > 0;
+}
+
+/**
+ * Clear sections button, context menu and tablet action: removes every cut
+ * (section planes, horizontal section, section box) and disarms placement.
+ */
+function clearAllSections() {
+  state.sectionMode = false;
+  if (state.clipBoxActive) clearClippingBox();
+  else clearSectionPlane();
+  setViewerStatus(uiText("vwSectionsCleared", "Sections cleared."));
 }
 
 /**
@@ -16707,9 +18796,10 @@ function placeSectionPlane(point, normal = new THREE.Vector3(0, 1, 0)) {
 function clearSectionPlane() {
   clipper.deleteAll();
   state.sectionPlane = null;
-  state.userSectionPlane = null;
+  state.userSectionPlanes = [];
   state.horizontalPlane = null;
   state.sectionDragActive = false;
+  syncSectionHandles();
   refreshSectionClipping();
   clearSectionFill();
   setActiveSectionToolButton();
@@ -16719,25 +18809,22 @@ function clearSectionPlane() {
 // CLIPPING BOX — 6 draggable planes around the whole model
 // ============================================================
 // Builds an axis-aligned box of clipping planes from the model bounding box
-// (full-model mode). Each face is a regular Clipper plane, so the existing
-// drag gizmos, section fill, and ESC-to-clear behaviour all work unchanged.
+// (full-model mode). Each face is a regular Clipper plane with its own dot,
+// so section fill and ESC-to-clear work unchanged.
 // Plane normals point INWARD (into the kept half-space): the inside of the
 // box stays visible, dragging any face cuts into the model from that side.
 
 // ------------------------------------------------------------
-// Section box arrows follow the box. Every face arrow sits where its face
-// was created; the section planes cut the arrows too, so pushing one face
-// past another face's arrow made that arrow vanish. While a face is
-// dragged (and once more on release), every OTHER arrow slides, inside
-// its own plane, to the middle of its face of the current box. Sliding
-// within the plane leaves the cut exactly as it is: only the handle moves.
+// Section box handles follow the box. While a face dot is dragged (and
+// once more on release), every OTHER face handle slides, inside its own
+// plane, to the middle of its face of the current box, so the six dots stay
+// on the box. Sliding within the plane leaves the cut exactly as it is.
 // planes: the 6 box planes in createClippingPlanes order, pairs per axis
-// [max face (normal -axis), min face (normal +axis)]. state.clipBoxPlanes
-// holds the plane IDs; attachClipBoxArrowFollow resolves them.
+// [max face (normal -axis), min face (normal +axis)] (see sectionBoxPlanes).
 // ------------------------------------------------------------
 const _cbCenter = new THREE.Vector3();
 const _cbFoot = new THREE.Vector3();
-function recenterClipBoxArrows(planes, skip = null) {
+function recenterClipBoxHandles(planes, skip = null) {
   if (!Array.isArray(planes) || planes.length !== 6) return;
   // box centre = halfway between each pair of opposite faces
   _cbCenter.set(0, 0, 0);
@@ -16750,7 +18837,7 @@ function recenterClipBoxArrows(planes, skip = null) {
     _cbCenter.addScaledVector(a, (sMin + sMax) / 2);
   }
   for (const p of planes) {
-    if (!p || p === skip || p.controls?.dragging) continue;
+    if (!p || p === skip) continue;
     const h = p.helper, pl = p.three;
     if (!h || !pl) continue;
     // foot of the centre on this face's plane
@@ -16759,24 +18846,6 @@ function recenterClipBoxArrows(planes, skip = null) {
     h.position.copy(_cbFoot);
     h.updateMatrixWorld(true);
     try { p.update?.(); } catch (e) { /* same plane either way */ }
-  }
-}
-function attachClipBoxArrowFollow(refs) {
-  if (!Array.isArray(refs) || refs.length !== 6) return;
-  // createFromNormalAndCoplanarPoint returns the plane ID (components 3.x):
-  // resolve the SimplePlane objects through the clipper list
-  const planes = refs.map((r) => (r && typeof r === "object" ? r : clipper.list.get(r)));
-  if (planes.some((p) => !p?.three || !p?.helper)) {
-    console.warn("[Section box] arrows cannot follow the box: planes not found");
-    return;
-  }
-  for (const p of planes) {
-    const c = p?.controls;
-    if (!c?.addEventListener) continue;
-    // live: the dragged face moves, the others follow it
-    c.addEventListener("change", () => { if (c.dragging) recenterClipBoxArrows(planes, p); });
-    // release: everything once more, the dragged arrow included
-    c.addEventListener("dragging-changed", (e) => { if (!e.value) recenterClipBoxArrows(planes); });
   }
 }
 
@@ -17128,14 +19197,13 @@ async function createClippingBox() {
     return false;
   }
 
-  attachClipBoxArrowFollow(state.clipBoxPlanes);
-
   // Single batch of side effects (instead of 6× from onAfterCreate).
+  syncSectionHandles();
   state.sectionPlane = getActiveSectionPlane();
   refreshSectionClipping();
   rebuildSectionFill();
   setActiveSectionToolButton("v3d-btn-clipbox");
-  setViewerStatus(uiText("vwClippingBoxPlacedDrag", "Clipping box placed, drag any face arrow to cut."));
+  setViewerStatus(uiText("vwClippingBoxPlacedDrag", "Section box placed. Drag any face dot to cut."));
   return true;
 }
 
@@ -17147,8 +19215,9 @@ function clearClippingBox() {
   state.clipBoxActive = false;
   state.clipBoxPlanes = [];
   state.sectionPlane = null;
-  state.userSectionPlane = null;
+  state.userSectionPlanes = [];
   state.horizontalPlane = null;
+  syncSectionHandles();
   refreshSectionClipping();
   clearSectionFill();
   setActiveSectionToolButton();
@@ -17571,24 +19640,17 @@ function axmRayTri(ox, oy, oz, dx, dy, dz, T, k) {
 // what the viewer shows, once per measurement: model -> { vis:Set|null, hide:Set|null } or absent (hidden model)
 function axmVisibilityContext() {
   const ctx = new Map();
-  const inactive = new Set();
-  if (state.classifierReady) {
-    for (const g of state.classifierGroups) {
-      if (g.classification === "MODELS" && !state.classifierActiveKeys.has(g.key)) inactive.add(g.model);
-    }
-  }
+  const checkedOff = modelsCheckedOff();
   const recs = state.models.size
     ? [...state.models.values()]
     : state.currentModel ? [{ model: state.currentModel, visible: true }] : [];
   for (const rec of recs) {
     const m = rec.model;
-    if (!m || rec.visible === false || inactive.has(m)) continue;
-    const isActive = m === state.currentModel;
-    const vis = isActive
-      ? getVisibleExpressIDs()
-      : (state.classifierVisibleByModel instanceof Map ? state.classifierVisibleByModel.get(m) ?? null : null);
-    const hide = isActive && state.userHiddenExpressIDs.size ? state.userHiddenExpressIDs : null;
-    ctx.set(m, { vis: vis instanceof Set ? vis : null, hide });
+    if (!m) continue;
+    // same rule as the screen (D63): every model with its own hides
+    const view = visibilityOfRec(rec, checkedOff);
+    if (view.hiddenAll) continue;
+    ctx.set(m, { vis: view.keep, hide: view.hide.size ? view.hide : null });
   }
   return ctx;
 }
@@ -18371,7 +20433,7 @@ async function areaFindRoom(point) {
         ? r.clone()
         : new THREE.Box3(new THREE.Vector3().copy(r.min), new THREE.Vector3().copy(r.max));
       if (b.isEmpty()) return;
-      const sb = toSceneBox(b, rec.root);
+      const sb = b; // getBoxes: scene space already
       const tol = 0.02;
       if (point.x < sb.min.x - tol || point.x > sb.max.x + tol) return;
       if (point.z < sb.min.z - tol || point.z > sb.max.z + tol) return;
@@ -19179,11 +21241,11 @@ function getExpressIDFromHit(hit, opts = {}) {
   // not free: it rebuilds the tree, refreshes visibility and re-streams
   // fragments tiles with their original materials, dissolving the clash
   // ghosting even when the selection itself gets rejected later.
-  if (typeof window.__clsPickGuard === "function" && hit?.localId != null) {
+  if (hit?.localId != null) {
     const ownerModel = owner
       ? state.models.get(owner)?.model || state.currentModel
       : state.currentModel;
-    if (!window.__clsPickGuard(ownerModel, Number(hit.localId))) return null;
+    if (!pickGuard.allow(ownerModel, Number(hit.localId))) return null;
   }
 
   if (owner && owner !== state.currentModelId) {
@@ -19360,6 +21422,10 @@ function clearSelectionEdges() {
  */
 function buildSelectionEdges(expressIDs) {
   clearSelectionEdges();
+  // Fragment models: the selection overlay draws the outline. The lookup
+  // below matches legacy `.fragment` meshes only and found nothing on them
+  // (verified 2026-11-25), while walking the whole scene once per id.
+  if (canUseElementOverlay(state.currentModel)) return;
   if (!state.modelRoot || !expressIDs || expressIDs.length === 0) {
     if (world?.renderer?.update) world.renderer.update();
     return;
@@ -19515,6 +21581,7 @@ function dxfReplyNorth(north) {
 function orientCameraPerpendicular(point, outward) {
   const controls = world?.camera?.controls;
   if (!controls) return;
+  leaveAxisView();
   const pos = controls.getPosition(new THREE.Vector3());
   const tgt = controls.getTarget(new THREE.Vector3());
   const dist = pos.distanceTo(tgt) || 10;
@@ -19578,6 +21645,7 @@ window.__dxfDebug = {
     THREE,
     classifier,
     projector: components.get(OBC.EdgeProjector),
+    daylight: daylightPreview,
   }),
 };
 // Tablet UI keeps engine operations here; its module owns presentation only.
@@ -19606,7 +21674,7 @@ function tabletState() {
   const active = {
     distance: state.measureMode, auto: state.autoDimensionMode, axis: state.axisMeasureMode,
     area: state.areaMode,
-    plane: state.sectionMode || !!state.userSectionPlane,
+    plane: state.sectionMode || state.userSectionPlanes.length > 0,
     horizontal: !!state.horizontalPlane, box: state.clipBoxActive,
     information: has("v3d-btn-properties"), classifier: has("v3d-btn-classifier"),
     settings: has("v3d-btn-settings"),
@@ -19617,7 +21685,8 @@ function tabletState() {
   if (state.horizontalPlane) {
     const box = getModelBox();
     if (box && !box.isEmpty() && box.max.y > box.min.y)
-      height = Math.max(0, Math.min(100, 100 * (state.horizontalPlane.origin.y - box.min.y) / (box.max.y - box.min.y)));
+      // helper = live handle point (arrow and dot drags move it, not origin)
+      height = Math.max(0, Math.min(100, 100 * (state.horizontalPlane.helper.position.y - box.min.y) / (box.max.y - box.min.y)));
   }
   return {
     ready: state.modelLoaded && !state.modelLoading, active, height,
@@ -19639,8 +21708,8 @@ tabletUi = initTabletUI({
       if (next) {
         document.getElementById("coo-bcf-dock")?.classList.add("closed");
         document.getElementById("coo-btn-bcf")?.removeAttribute("active");
-        viewCubeGizmo?.dispose?.();
-        viewCubeGizmo = null;
+        disposeViewCubeGizmo();
+        leaveAxisView();
         desktopTabletTabs = { fc: state.fcTab, settings: _settingsActiveTab };
         setFirstPerson(false);
         state.fcTab = "classifier";
@@ -19678,7 +21747,7 @@ tabletUi = initTabletUI({
       if (id === "settings") {
         finishTabletTool();
         _settingsActiveTab = "options";
-        toggleSettingsPanel(document.getElementById("v3d-btn-settings"));
+        toggleSettingsPanel();
         return;
       }
       closeTabletPeers();
@@ -19686,6 +21755,7 @@ tabletUi = initTabletUI({
       if (id === "resetFilters") { await resetAllFilters(); return; }
       if (id === "resetView") { resetCameraToInitial(true); return; }
       const wasActive = tabletState().active[id];
+      const wasArmed = state.sectionMode; // finishTabletTool disarms it
       finishTabletTool();
       const button = (name) => document.getElementById(name);
       if (id === "distance" && !wasActive) toggleMeasureMode(button("v3d-btn-measure"));
@@ -19693,22 +21763,25 @@ tabletUi = initTabletUI({
       else if (id === "axis" && !wasActive) toggleAxisMeasureMode(button("v3d-btn-axismeasure"));
       else if (id === "area" && !wasActive) toggleAreaMode(button("v3d-btn-area"));
       else if (id === "plane") {
-        if (!wasActive || state.userSectionPlane) toggleSectionPlane(button("v3d-btn-clip"));
+        // tap arms one more plane; a second tap while armed just disarms
+        if (!wasArmed) toggleSectionPlane(button("v3d-btn-clip"));
       } else if (id === "horizontal") createHorizontalDownSection(button("v3d-btn-section-down"));
       else if (id === "box") toggleClippingBox(button("v3d-btn-clipbox"));
       else if (id === "clearMeasurements") clearMeasurements();
-      else if (id === "clearSections") {
-        if (state.clipBoxActive) clearClippingBox();
-        else clearSectionPlane();
-      }
+      else if (id === "clearSections") clearAllSections();
     },
     setSectionHeight(percent) {
       if (!state.horizontalPlane) return;
       const box = getModelBox();
       if (!box || box.isEmpty()) return;
-      const point = state.horizontalPlane.origin.clone();
+      // from the live handle point and normal: keeps arrow/dot drags and a
+      // flipped direction (copies: setFromNormalAndCoplanarPoint resets normal)
+      const plane = state.horizontalPlane;
+      const point = plane.helper.position.clone();
       point.y = box.min.y + (box.max.y - box.min.y) * Math.max(0, Math.min(100, percent)) / 100;
-      state.horizontalPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, -1, 0), point);
+      plane.setFromNormalAndCoplanarPoint(plane.normal.clone(), point);
+      // fill off while the plane moves, like a dot drag (B12); rebuilt on commit
+      if (sectionFillGroup) clearSectionFill();
       refreshSectionClipping();
       updateFragmentsThrottled();
     },

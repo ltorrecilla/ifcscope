@@ -27,7 +27,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 import {
   ExtMatcher, ExtMultiSource, buildMatchReport, normalizeKey,
@@ -163,12 +163,15 @@ export class ExtPanel {
               title="Clear filters and search" data-i18n-title="extClearFiltersTip">
               <i data-lucide="filter-x" class="w-4 h-4 text-slate-500"></i>
             </button>
-            <div class="relative flex-1 min-w-[150px]">
+            <div class="relative flex-1 min-w-[120px]">
               <i data-lucide="search" class="w-3.5 h-3.5 absolute left-2.5 top-1.5 text-slate-400 pointer-events-none"></i>
               <input type="text" data-ref="searchInput" disabled
                 class="w-full h-[26px] pl-7 pr-2 py-1.5 text-xs bg-white text-slate-800 border border-slate-300 rounded focus:border-accent focus:ring-1 focus:ring-accent outline-none placeholder-slate-400 shadow-sm"
                 placeholder="Search data..." data-i18n-placeholder="extSearchData"/>
             </div>
+            <!-- close the docked panel: shown only while the toolbar sits in #ext-dock-top (src/style.css .ext-dock-x), click in ext-boot.js -->
+            <button type="button" data-ref="btnDockClose" class="dock-x ext-dock-x" title="Close" aria-label="Close"
+              data-i18n-title="extClose" data-i18n-aria="extClose"><i data-lucide="x"></i></button>
           </div>
           <div class="flex flex-wrap items-center gap-2 pt-1 pb-1 w-full">
             <button data-ref="btnUndo" disabled class="${ICON_BTN_CLS}" title="Undo" data-i18n-title="extUndo"><i data-lucide="undo-2" class="w-4 h-4"></i></button>
@@ -363,17 +366,29 @@ export class ExtPanel {
   // { ifcClass, discipline = "COO", group, columns: [names], rows:
   //   [{ modelFileName, guid, values: { colName: value } }] }
   // Ensures discipline/group/attributes, maps models with alias tolerance,
-  // merges rows keyed by GlobalId. Returns the number of rows written.
+  // merges rows keyed by model + GlobalId. Returns the number of rows written.
   // helpers: calculation column names (optional; default from the use case
   // table in rel-file.js). Results come first, helpers last; result columns
   // this run no longer produces are removed (values included).
-  writeSystemRows({ ifcClass, discipline = "COO", group, columns = [], helpers = null, rows = [] }) {
+  // Derived results are not External Data edits: they live in their own
+  // project file (rel-file.js). Every store change below is therefore made
+  // without history (B4): no undo entry (Undo never removes them), the
+  // user's redo stack is kept, no "Unsaved changes".
+  writeSystemRows(args) {
+    const n = this.store.withoutHistory(() => this._writeSystemRowsNow(args));
+    if (n) this.store.saveSession();
+    // visible immediately when the user is looking at that class
+    if (n && this.store.state.activeClass === String(args?.ifcClass || "").toUpperCase()) {
+      this._populateClasses?.();
+      this.refreshGrid?.();
+    }
+    return n;
+  }
+  // writeSystemRows body; runs inside store.withoutHistory()
+  _writeSystemRowsNow({ ifcClass, discipline = "COO", group, columns = [], helpers = null, rows = [] }) {
     const cls = String(ifcClass || "").toUpperCase();
     if (!cls || !group || !rows.length) return 0;
     const st = this.store;
-    // derived results are not External Data edits: they are stored in their
-    // own project file (rel-file.js), so they never mark "Unsaved changes"
-    const wasDirty = st.dirty;
 
     // discipline / group by NAME (created once, reused forever)
     let disc = st.state.disciplines.find((d) => d.name === discipline);
@@ -417,8 +432,12 @@ export class ExtPanel {
       return cid;
     };
 
-    const rowsIn = {};
-    let n = 0;
+    // Incoming rows grouped PER MODEL, then keyed by GlobalId: the same
+    // GlobalId in two models (buildings copied from one template) stays two
+    // rows. mergeRowsIn keys rows by its object keys, so one object keyed
+    // by GlobalId alone would keep only the last model (B2). Same pattern
+    // as the Excel import (ext-excel.js).
+    const rowsByModel = new Map(); // modelId -> { guid: incoming row }
     for (const r of rows) {
       if (!r?.guid) continue;
       const values = {};
@@ -426,23 +445,74 @@ export class ExtPanel {
         const aid = attrIdByName[colName];
         if (aid) values[aid] = v;
       }
-      rowsIn[r.guid] = {
-        modelId: resolveModelId(r.modelFileName || ""),
-        globalId: r.guid,
-        values,
-      };
-      n++;
+      const modelId = resolveModelId(r.modelFileName || "");
+      if (!rowsByModel.has(modelId)) rowsByModel.set(modelId, {});
+      rowsByModel.get(modelId)[r.guid] = { modelId, globalId: r.guid, values };
     }
-    if (!n) { if (!wasDirty && st.dirty) st._setDirty(false); return 0; }
-    st.mergeRowsIn(cls, rowsIn, "rel:write");
-    if (!wasDirty && st.dirty) { st._setDirty(false); st.saveSession(); }
+    // rows stored: one per model + GlobalId (a repeat within a model merges)
+    let n = 0;
+    for (const rowsIn of rowsByModel.values()) n += Object.keys(rowsIn).length;
+    for (const rowsIn of rowsByModel.values()) st.mergeRowsIn(cls, rowsIn, "rel:write");
+    // these columns are fresh now: a row-delete undo must not bring back
+    // their older values (B7)
+    st.stampSystemAttrs(Object.values(attrIdByName));
+    return n;
+  }
 
-    // visible immediately when the user is looking at that class
-    if (st.state.activeClass === cls) {
+  // Replace EVERY result of one derived group (one Model Relationships use
+  // case) with a fresh set: blocks = [{ ifcClass, discipline, columns,
+  // helpers, rows }] as for writeSystemRows, written under `group`.
+  //   1. old values of the group are removed in every class, so an element
+  //      the new run no longer reports keeps nothing (writeSystemRows alone
+  //      only merges);
+  //   2. the group's columns are dropped from classes that get no block;
+  //   3. rows left without any value are dropped, but only rows that exist
+  //      for derived data alone (see _dropEmptyDerivedRows);
+  //   4. the blocks are written.
+  // Direct state edits like _tidyRelAttributes, writes without history
+  // (writeSystemRows): no undo entry, no "Unsaved changes". Returns the
+  // number of rows written.
+  replaceSystemGroup(group, blocks = []) {
+    const st = this.store;
+    const grp = st.state.groups.find((g) => g.name === group);
+    const touched = new Set(); // classes whose derived data changed
+    if (grp) {
+      const old = st.state.attributes.filter((a) => a.system === REL_SYSTEM && a.groupId === grp.id);
+      for (const a of old) touched.add(a.ifcClass);
+      st._stripValues(old.map((a) => a.id));
+      st.stampSystemAttrs(old.map((a) => a.id)); // cleared values are stale too (B7)
+      const written = new Set(blocks.map((b) => String(b.ifcClass || "").toUpperCase()));
+      const gone = new Set(old.filter((a) => !written.has(a.ifcClass)).map((a) => a.id));
+      if (gone.size) st.state.attributes = st.state.attributes.filter((a) => !gone.has(a.id));
+      this._dropEmptyDerivedRows(touched);
+    }
+    let n = 0;
+    for (const b of blocks) n += this.writeSystemRows({ ...b, group });
+    st.saveSession();
+    // cleared class on screen: writeSystemRows refreshes written classes only
+    if (touched.has(st.state.activeClass)) {
       this._populateClasses?.();
       this.refreshGrid?.();
     }
     return n;
+  }
+
+  // Rows emptied by a derived-data clear. A row is dropped only when it has
+  // no value left, no localId (never matched to a model element by a link)
+  // and its class has no user column: such a row only ever existed to hold
+  // derived results. Linked rows and classes with user columns stay intact.
+  _dropEmptyDerivedRows(classes) {
+    const st = this.store;
+    for (const cls of classes) {
+      const list = st.state.lists[cls];
+      if (!list) continue;
+      if (st.state.attributes.some((a) => a.ifcClass === cls && !a.system)) continue;
+      for (const [sk, row] of Object.entries(list.rows || {})) {
+        const vals = row.values || {};
+        const empty = !Object.values(vals).some((v) => v !== "" && v != null);
+        if (empty && row.localId == null) delete list.rows[sk];
+      }
+    }
   }
 
   // Derived columns of one class + discipline + group: drop the ones the
@@ -607,8 +677,9 @@ export class ExtPanel {
   }
 
   // derived results files (one per use case) -> display (read-only COO
-  // columns). Absent or unreadable: that use case shows nothing, no error
-  // (results come back on its next run). The pre-split combined
+  // columns). A readable file replaces that use case's rows in the browser.
+  // Absent or unreadable: no error, the browser copy (if any) stays until
+  // the next run. The pre-split combined
   // <coordination>_Relationships.xlsx is NOT read: it may hold outdated rows.
   async _loadRelationships(ctx) {
     const X = this._xlsx();
@@ -622,8 +693,9 @@ export class ExtPanel {
       let blocks = [];
       try { blocks = readRelationshipsWorkbook(await file.arrayBuffer(), X); }
       catch (err) { console.warn("[ext] relationships file not readable", rel, err); continue; }
-      // a file only restores its own use case
-      for (const b of blocks) if (b.group === uc.group) n += this.writeSystemRows(b);
+      // a file only restores its own use case, and REPLACES what the browser
+      // held for it (older rows of that use case must not survive)
+      n += this.replaceSystemGroup(uc.group, blocks.filter((b) => b.group === uc.group));
     }
     return n;
   }
@@ -823,12 +895,27 @@ export class ExtPanel {
   // the combined project slot the selector's job is now SCOPE: choose
   // which loaded models feed the class list, the grid and the exports.
   // Out-of-scope rows stay in the store untouched (never orphaned).
+  // A model counts as loaded when its source is ready AND, with a viewer,
+  // the viewer still lists it: a source of a model removed from the viewer
+  // stays registered and would otherwise look live. No viewer models (IFC
+  // text route): the source alone decides.
+  _isLoadedNow(modelId) {
+    if (!this.multi.isAvailable(modelId)) return false;
+    let regs = [];
+    try { regs = window.__cooModels?.list?.() || []; } catch { regs = []; }
+    if (!regs.length) return true;
+    return regs.some((r) => [r.id, r.fileName].some((x) => x && (x === modelId || isModelIdAlias(x, modelId))));
+  }
+  // Models offered by the scope menu and counted by its label: LOADED
+  // models only. The store registry also keeps models of earlier sessions,
+  // the project data file and relationships files (their rows need that
+  // identity); those stay in the store, untouched, but are not listed.
   _modelEntries() {
-    // union: registered live sources + store registry (rows may reference
-    // models that are not loaded right now). The SAME physical model can
+    // union: registered live sources + store registry (aliases resolve the
+    // stored ids onto the live entries). The SAME physical model can
     // appear under two ids (IFC file name and fragments id) - group
     // aliases into ONE entry; the ids array keeps every alias so scope
-    // matching stays exact.
+    // matching stays exact. Entries without a loaded model are dropped.
     const trim = (s) => String(s || "").replace(/_\d+_\d+$/, "");
     const groups = []; // [{ ids:[], label, available }]
     const add = (id, available, preferLabel) => {
@@ -845,19 +932,20 @@ export class ExtPanel {
       if (!g.label || /\.ifc$/i.test(String(preferLabel || "")) || cand.length < g.label.length)
         g.label = cand;
     };
-    for (const mid of this.multi.modelIds) add(mid, this.multi.isAvailable(mid));
+    for (const mid of this.multi.modelIds) add(mid, this._isLoadedNow(mid));
     for (const m of this.store.listModels())
       add(m.id, false, /\.ifc$/i.test(String(m.fileName || "")) ? m.fileName : null);
+    const loaded = groups.filter((g) => g.available);
     // discipline tag from the coordination registry, shown in the menu so
     // the same-discipline default scope is self-explanatory
     try {
       const regs = window.__cooModels?.list?.() || [];
-      for (const g of groups) {
+      for (const g of loaded) {
         const reg = regs.find((r) => g.ids.some((id) => r.id === id || isModelIdAlias(r.id, id)));
         if (reg?.tag) g.label += " [" + String(reg.tag).toUpperCase() + "]";
       }
     } catch { /* no registry */ }
-    return groups.sort((a, b) => a.label.localeCompare(b.label));
+    return loaded.sort((a, b) => a.label.localeCompare(b.label));
   }
   _renderModelsLabel() {
     const lbl = this.el.btnModelsLabel;
@@ -925,7 +1013,7 @@ export class ExtPanel {
       });
     }
     for (const e of entries) {
-      const box = mkRow(e.label + (e.available ? "" : " " + tt("extNotLoaded", "(not loaded)")), false, !e.available);
+      const box = mkRow(e.label, false, false); // entries are loaded models only
       boxes.set(e, box);
       box.addEventListener("change", () => {
         if (box.checked) picked.add(e); else picked.delete(e);

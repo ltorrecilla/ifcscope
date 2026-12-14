@@ -1,3 +1,6 @@
+import { specificationsFromJson, specificationsFromXml, specificationsFromWorkbook, specificationColumns } from "./qcp-specifications.js";
+import "../ids/ids-qcheck-contract.js";
+import "../ids/ids-companion-delivery.js";
 // ============================================================
 // qcp-rules.js — rules loader + validation engine (no DOM)
 // ============================================================
@@ -18,12 +21,13 @@
 //     format:        string,            // human label, e.g. "IDS XML"
 //     projectTitle:  string,
 //     projectInfo:   ProjectInfo,       // see below
-//     validationRules: {                // standard IDS, cell-level
+//     specifications: [],              // authoritative independent IDS records
+//     validationRules: {                // column index; legacy Elementplan rules
 //       [CLASS]: { [PSET]: { [PROP]: Rule } }
 //     },
 //     qcheckRules:   QcRule[],          // advanced checks (see below)
 //     ruleCount:        number,
-//     uniqueSpecsCount: number,         // = Object.keys(validationRules)
+//     uniqueSpecsCount: number,         // specification occurrences, not classes
 //     uniqueReqsCount:  number
 //   }
 //
@@ -143,7 +147,7 @@ export function formatBoolean(val) {
 export function validateValue(value, ruleObj) {
   if (!ruleObj) return true;
 
-  const valStr = String(value || "").trim();
+  const valStr = String(value ?? "").trim();
   const valUpper = valStr.toUpperCase();
   const isEmpty =
     !valStr ||
@@ -190,21 +194,13 @@ function getLocalNodes(parent, localName) {
   );
 }
 
-function getDeepValue(parent, ...localNames) {
-  let current = parent;
-  for (const name of localNames) {
-    if (!current) return "";
-    current = getLocalNodes(current, name)[0];
-  }
-  return current ? current.textContent : "";
-}
-
 // Build a normalized QcRule from a loosely-typed raw row/object.
 // `raw` keys are read defensively because Excel, JSON-Generator and
 // JSON-Audit payloads name them slightly differently.
 function normalizeQcRule(raw) {
-  const cType = raw.check_type || raw.checkType || "";
-  const rawFormula = raw.formula_or_pattern || raw.expected_value || "";
+  const suppliedType = String(raw.check_type || raw.checkType || "").trim();
+  const cType = [...EXTENDED_QC_TYPES,"Conditional","Uniqueness","Regex","Cross-Property"].find(type => type.toLowerCase() === suppliedType.toLowerCase()) || suppliedType;
+  const rawFormula = raw.formula_or_pattern ?? raw.expected_value ?? "";
   const isExtended = EXTENDED_QC_TYPES.includes(cType);
 
   const obj = {
@@ -213,11 +209,37 @@ function normalizeQcRule(raw) {
     check_type: cType,
     target_pset: raw.target_pset || raw.targetPset || "",
     target_property: raw.target_property || raw.targetProperty || "",
-    formula_or_pattern: isExtended ? rawFormula : translateShorthand(rawFormula),
+    formula_or_pattern: rawFormula,
+    trigger_entity: raw.trigger_entity ?? "",
+    trigger_pset: raw.trigger_pset ?? "",
+    trigger_property: raw.trigger_property ?? "",
+    trigger_value: raw.trigger_value ?? "",
+    enabled: raw.enabled !== false,
     severity: raw.severity || "Error",
     description: raw.description || "",
   };
 
+  // Keep malformed execution options visible even when no objects match.
+  // Do not coerce strings such as "false" to enabled/true or discard v1 fields.
+  const allowed = new Set(["rule_id","ruleId","entity","target_entity","check_type","checkType","target_pset","targetPset","target_property","targetProperty","formula_or_pattern","expected_value","trigger_entity","trigger_pset","trigger_property","trigger_value","enabled","severity","description","target_attribute","scope","forbidden_values","case_sensitive","trim_whitespace","match_mode","orphan_mode","tolerance_below","tolerance_above","storey_pattern"]);
+  const unknown = Object.keys(raw).filter(key=>!allowed.has(key));
+  if (unknown.length) obj.normalizationIssue = {status:"unsupported",message:"Unknown QCheck fields: " + unknown.join(", ")};
+  for (const key of ["enabled","case_sensitive","trim_whitespace"]) {
+    if (raw[key] !== undefined && typeof raw[key] !== "boolean") obj.normalizationIssue = {status:"invalid",message:"QCheck boolean option has an invalid type: " + key};
+  }
+  if (raw.forbidden_values !== undefined && (!Array.isArray(raw.forbidden_values) || raw.forbidden_values.some(value=>typeof value !== "string"))) obj.normalizationIssue = {status:"invalid",message:"Forbidden values must be an array of strings."};
+  for (const [a,b] of [["entity","target_entity"],["formula_or_pattern","expected_value"],["target_pset","targetPset"],["target_property","targetProperty"]]) {
+    if (raw[a] !== undefined && raw[b] !== undefined && raw[a] !== raw[b]) obj.normalizationIssue = {status:"invalid",message:"Conflicting QCheck aliases: " + a + ", " + b};
+  }
+
+  if (cType === "Conditional" && !obj.trigger_property && typeof rawFormula === "string") {
+    // Workbook serialization is data, never JavaScript. Ambiguous quoting is
+    // rejected by the ordinary missing-trigger diagnostic, never evaluated.
+    const match = rawFormula.match(/^IF\(\{(IFC[A-Z0-9_]+)\.([^{}.]+)\.([^{}]+)\}=='([^']*)'\) THEN '([^']*)'$/);
+    if (match) {
+      [obj.trigger_entity,obj.trigger_pset,obj.trigger_property,obj.trigger_value,obj.formula_or_pattern] = match.slice(1);
+    }
+  }
   if (isExtended) {
     const ex = parseQcExtras(rawFormula);
     if (cType === "GuidUniqueness") {
@@ -315,8 +337,6 @@ function projectKeyFor(label) {
 //  ROUTE 1 — IDS XML (.ids / .xml)
 // ============================================================
 export function parseRulesFromXml(text) {
-  const validationRules = {};
-  let ruleCount = 0;
   let projectTitle = "";
 
   const parser = new DOMParser();
@@ -332,86 +352,54 @@ export function parseRulesFromXml(text) {
     projectTitle = projectInfo.title;
   }
 
-  const allNodes = Array.from(xmlDoc.getElementsByTagName("*"));
-  const specs = allNodes.filter((n) => n.localName === "specification");
+  const specifications = specificationsFromXml(xmlDoc);
+  return { idsXml: text, specifications, validationRules: specificationColumns(specifications), qcheckRules: [], projectTitle, projectInfo, ruleCount: specifications.reduce((n, spec) => n + spec.requirements.length, 0) };
 
-  specs.forEach((spec) => {
-    const applicability = getLocalNodes(spec, "applicability")[0];
-    if (!applicability) return;
-
-    const classes = [];
-    Array.from(applicability.children).forEach((appChild) => {
-      if (appChild.localName === "entity") {
-        const val = getDeepValue(appChild, "name", "simpleValue");
-        if (val) classes.push(val.toUpperCase());
-      }
-    });
-
-    const requirements = getLocalNodes(spec, "requirements")[0];
-    if (!requirements) return;
-
-    Array.from(requirements.children).forEach((req) => {
-      if (req.localName !== "property" && req.localName !== "attribute") return;
-
-      const pset = getDeepValue(req, "propertySet", "simpleValue")?.toUpperCase();
-      const prop = (
-        getDeepValue(req, "name", "simpleValue") ||
-        getDeepValue(req, "baseName", "simpleValue")
-      )?.toUpperCase();
-      if (!pset || !prop) return;
-
-      let enums = null,
-        pattern = null,
-        min = null,
-        max = null;
-      const minOccurs = req.getAttribute("minOccurs") === "0" ? "optional" : "required";
-      const maxOccurs = req.getAttribute("maxOccurs") === "0" ? "prohibited" : "optional";
-
-      const valNode = getLocalNodes(req, "value")[0];
-      if (valNode) {
-        const simpleValNode = getLocalNodes(valNode, "simpleValue")[0];
-        const restNode = getLocalNodes(valNode, "restriction")[0];
-        if (simpleValNode) {
-          const patStr = translateShorthand(simpleValNode.textContent);
-          if (patStr) pattern = new RegExp(patStr);
-        } else if (restNode) {
-          const enumNodes = getLocalNodes(restNode, "enumeration");
-          if (enumNodes.length > 0) {
-            enums = enumNodes.map((n) => n.getAttribute("value").toUpperCase());
-          }
-          const patNode = getLocalNodes(restNode, "pattern")[0];
-          if (patNode) {
-            const patStr = translateShorthand(patNode.getAttribute("value"));
-            if (patStr) pattern = new RegExp(patStr);
-          }
-          const minNode = getLocalNodes(restNode, "minInclusive")[0];
-          if (minNode) min = parseFloat(minNode.getAttribute("value"));
-          const maxNode = getLocalNodes(restNode, "maxInclusive")[0];
-          if (maxNode) max = parseFloat(maxNode.getAttribute("value"));
-        }
-      }
-
-      classes.forEach((cls) => {
-        if (!validationRules[cls]) validationRules[cls] = {};
-        if (!validationRules[cls][pset]) validationRules[cls][pset] = {};
-        validationRules[cls][pset][prop] = { enums, pattern, min, max, minOccurs, maxOccurs };
-        ruleCount++;
-      });
-    });
-  });
-
-  return { validationRules, qcheckRules: [], projectTitle, projectInfo, ruleCount };
 }
 
 // ============================================================
 //  ROUTE 2 — JSON (ArgosQC / QCheck)
 // ============================================================
+// Collections that identify a legacy QCheck / IDS-generator rules file.
+const LEGACY_RULE_COLLECTIONS = ["standard_ids_rules", "qcheck_custom_rules", "rules"];
+
+// Identify a rules JSON before it can replace the loaded rules. Only known
+// formats pass: an unknown object must never load as an empty rule set
+// (IDS Builder handoff, section 2). Versioned documents are validated by
+// the delivery contract afterwards. Throws an English, translatable error.
+function assertRulesJson(payload) {
+  const unrecognized = () => new Error(tt("qcpRulesUnrecognized",
+    "This JSON file is not a rules file. Load an IDS file, QCheck rules or an IDS/QCheck package."));
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw unrecognized();
+  if (Object.hasOwn(payload, "format") || Object.hasOwn(payload, "format_version")) return;
+  if (payload.app === "liteAECO-ids") {
+    throw new Error(tt("qcpRulesBuilderProject",
+      "This is an IDS Builder project file. Open it in IDS Builder, then export IDS or QCheck rules."));
+  }
+  const collections = LEGACY_RULE_COLLECTIONS.filter((key) => Object.hasOwn(payload, key));
+  if (collections.some((key) => !Array.isArray(payload[key]))) throw unrecognized();
+  // An explicit legacy ruleset may be empty: that means "no checks", not a wrong file.
+  if (!collections.length && payload._meta?.file_type !== "QCheck_Ruleset") throw unrecognized();
+}
+
+// Human label of the loaded rules (Rules button, status line). A versioned
+// companion names its format version and revision; a pair names both files.
+export function rulesFormatLabel(ruleSet) {
+  const companion = ruleSet?.companion;
+  if (!companion) return ruleSet?.format || "";
+  const label = `QCheck v${companion.format_version}, revision ${companion.revision}`;
+  return ruleSet.idsBytes ? `IDS + ${label}` : label;
+}
+
 export function parseRulesFromJson(text) {
   const payload = typeof text === "string" ? JSON.parse(text) : text;
-  const validationRules = {};
+  assertRulesJson(payload);
+  if (Object.hasOwn(payload, "format") || Object.hasOwn(payload, "format_version")) {
+    globalThis.IDSCompanionDelivery.validate(payload);
+    return {companion:payload, specifications:[], validationRules:{}, qcheckRules:[], projectInfo:emptyProjectInfo(), projectTitle:"", ruleCount:0};
+  }
   let qcheckRules = [];
   let projectTitle = "";
-  let ruleCount = 0;
 
   const projectInfo = emptyProjectInfo();
   if (payload.project_info && typeof payload.project_info === "object") {
@@ -434,46 +422,9 @@ export function parseRulesFromJson(text) {
     qcheckRules = rawQc.map(normalizeQcRule);
   }
 
-  // Standard IDS rules
-  if (payload.standard_ids_rules) {
-    payload.standard_ids_rules.forEach((spec) => {
-      const classes = (spec.applicabilities || [])
-        .filter((app) => app.facet === "Entity")
-        .map((app) => app.value.toUpperCase());
+  const specifications = specificationsFromJson(payload.standard_ids_rules || []);
+  return { specifications, validationRules: specificationColumns(specifications), qcheckRules, projectTitle, projectInfo, ruleCount: specifications.reduce((n, spec) => n + spec.requirements.length, qcheckRules.length) };
 
-      classes.forEach((cls) => {
-        if (!validationRules[cls]) validationRules[cls] = {};
-        (spec.requirements || []).forEach((req) => {
-          if (req.requirement_type !== "Property") return;
-          const pset = (req.pset_or_system || "").toUpperCase();
-          const prop = (req.property_or_attribute || "").toUpperCase();
-          if (!validationRules[cls][pset]) validationRules[cls][pset] = {};
-          validationRules[cls][pset][prop] = {
-            enums: req.enum_values
-              ? req.enum_values.split(",").map((s) => s.trim().toUpperCase())
-              : null,
-            pattern: req.pattern ? new RegExp(req.pattern) : null,
-            min:
-              req.min_value !== "" && req.min_value != null
-                ? parseFloat(req.min_value)
-                : null,
-            max:
-              req.max_value !== "" && req.max_value != null
-                ? parseFloat(req.max_value)
-                : null,
-            minOccurs: req.min_occurs,
-            maxOccurs: req.max_occurs,
-          };
-          ruleCount++;
-        });
-      });
-    });
-    ruleCount += qcheckRules.length;
-  } else if (String(fileType).toLowerCase().includes("qcheck")) {
-    ruleCount = qcheckRules.length;
-  }
-
-  return { validationRules, qcheckRules, projectTitle, projectInfo, ruleCount };
 }
 
 // ============================================================
@@ -539,50 +490,10 @@ export function parseRulesFromWorkbook(wb, xlsx) {
       }
     }
 
-    // Specifications -> class list per spec id
-    const specsHeaders = specsData[0] || [];
-    const facetCol = specsHeaders.findIndex((h) => String(h).toUpperCase() === "APP_FACET");
-    const valCol = specsHeaders.findIndex((h) => String(h).toUpperCase() === "APP_VALUE");
-    const finalFacetCol = facetCol !== -1 ? facetCol : 4;
-    const finalValCol = valCol !== -1 ? valCol : 5;
+    const hierarchy = wb.Sheets["Spatial Hierarchy"];
+    const specifications = specificationsFromWorkbook(specsData, reqsData, hierarchy ? XLSX.utils.sheet_to_json(hierarchy, {header: 1, defval: ""}) : []);
+    return {specifications, validationRules: specificationColumns(specifications), qcheckRules, projectTitle, projectInfo, ruleCount: specifications.reduce((n, spec) => n + spec.requirements.length, qcheckRules.length)};
 
-    const specMap = {};
-    for (let i = 1; i < specsData.length; i++) {
-      const row = specsData[i];
-      if (!row[0]) continue;
-      if (String(row[finalFacetCol]).trim() === "Entity" && row[finalValCol]) {
-        if (!specMap[row[0]]) specMap[row[0]] = [];
-        specMap[row[0]].push(String(row[finalValCol]).trim().toUpperCase());
-      }
-    }
-
-    // Requirements -> per-class/pset/prop rules
-    for (let i = 1; i < reqsData.length; i++) {
-      const r = reqsData[i];
-      const specID = r[0];
-      if (!specID || !specMap[specID] || String(r[1]).trim() !== "Property") continue;
-
-      const pset = String(r[2] || "").trim().toUpperCase();
-      const prop = String(r[3] !== undefined ? formatBoolean(r[3]) : "").trim().toUpperCase();
-      if (!pset || !prop) continue;
-
-      const enumsStr = r[5] !== undefined ? String(r[5]) : "";
-      const patternStr = r[6] !== undefined ? translateShorthand(String(r[6])) : "";
-
-      specMap[specID].forEach((cls) => {
-        if (!validationRules[cls]) validationRules[cls] = {};
-        if (!validationRules[cls][pset]) validationRules[cls][pset] = {};
-        validationRules[cls][pset][prop] = {
-          enums: enumsStr ? enumsStr.split(",").map((s) => s.trim().toUpperCase()) : null,
-          pattern: patternStr ? new RegExp(patternStr) : null,
-          min: r[7] !== "" && r[7] !== undefined ? parseFloat(r[7]) : null,
-          max: r[8] !== "" && r[8] !== undefined ? parseFloat(r[8]) : null,
-          minOccurs: String(r[9] || "").toLowerCase().trim(),
-          maxOccurs: String(r[10] || "").toLowerCase().trim(),
-        };
-        ruleCount++;
-      });
-    }
   }
   // ---- Route B: flat Elementplan sheet ----
   else if (elementPlanSheet) {
@@ -627,7 +538,9 @@ export function parseRulesFromWorkbook(wb, xlsx) {
     throw new Error("Unrecognized Excel format. Missing 'Specifications' or 'Elementplan' sheet.");
   }
 
-  return { validationRules, qcheckRules, projectTitle, projectInfo, ruleCount };
+  // Elementplan rows name a class for all its subtypes (IFCWALL covers
+  // IFCWALLSTANDARDCASE); see ruleClassesFor() in qcp-relations.js.
+  return { validationRules, validationSubtypes: true, qcheckRules, projectTitle, projectInfo, ruleCount };
 }
 
 // ============================================================
@@ -636,12 +549,18 @@ export function parseRulesFromWorkbook(wb, xlsx) {
 //  `opts.readWorkbook`: optional async (file) => workbook override
 // ============================================================
 export async function parseRulesFile(file, opts = {}) {
+  if (/\.(json|zip)$/i.test(file.name || "") && file.size > 17 * 1024 * 1024) throw new Error("Companion input exceeds 17 MiB.");
   const name = (file.name || "").toLowerCase();
   let base;
   let format;
 
-  if (name.endsWith(".xml") || name.endsWith(".ids")) {
-    base = parseRulesFromXml(await file.text());
+  if (name.endsWith(".zip")) {
+    const packageData = globalThis.IDSCompanionDelivery.unzip(new Uint8Array(await file.arrayBuffer()));
+    base = {...parseRulesFromXml(globalThis.IDSCompanionDelivery.decode(packageData.idsBytes)), ...packageData};
+    format = "IDS/QCheck package";
+  } else if (name.endsWith(".xml") || name.endsWith(".ids")) {
+    const idsBytes = file.arrayBuffer ? new Uint8Array(await file.arrayBuffer()) : new TextEncoder().encode(await file.text());
+    base = {...parseRulesFromXml(globalThis.IDSCompanionDelivery.decode(idsBytes)), idsBytes};
     format = name.endsWith(".ids") ? "IDS XML" : "XML";
   } else if (name.endsWith(".json")) {
     const payload = JSON.parse(await file.text());
@@ -669,8 +588,9 @@ export async function parseRulesFile(file, opts = {}) {
     throw new Error(tt("qcpRulesUnsupported", "Unsupported rules file: {file}", { file: file.name }));
   }
 
-  const { uniqueSpecsCount, uniqueReqsCount } = ruleMetrics(base.validationRules);
+  const { uniqueSpecsCount, uniqueReqsCount } = base.specifications ? {uniqueSpecsCount: base.specifications.length, uniqueReqsCount: base.specifications.reduce((n, spec) => n + spec.requirements.length, 0)} : ruleMetrics(base.validationRules);
   base.projectInfo = normalizeProjectInfo(base.projectInfo);
   if (!base.projectTitle) base.projectTitle = base.projectInfo.title;
+  if (base.companion) format = rulesFormatLabel({ ...base, format });
   return { format, ...base, uniqueSpecsCount, uniqueReqsCount };
 }

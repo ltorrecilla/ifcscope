@@ -9,8 +9,10 @@
 //                      Data: the page calls it whether or not that started.
 // Exposes:  window.__issuesHideSection, __clsHideSection, __relHideSection
 //           (main.js calls them when it shows a built-in section).
-// Reads:    window.__extHideSection (optional), __cooDiff, __openModelsSettings,
-//           __clsToggleReview, lucide.
+// Reads:    window.__extHideSection (optional), __openModelsSettings,
+//           __clsToggleReview, lucide; clashSection.__clsMode (P10 A9b:
+//           Clash Review opens the Structure review in Structure check
+//           mode). Starts aln-dock.js (Structure check bottom panel).
 // State:    private to initCooSections: issuesBoardInit, clashInit, relInit
 //           (each panel module is loaded on first use).
 // Listens:  clicks on nav and toolbar buttons; two MutationObservers on the
@@ -19,8 +21,9 @@
 
 import { initCooProjectPanel } from './coo-project-panel.js';
 import { setScrollLock, enterAuditLayout, hideAppSections, hideAuditPeers, isVisible } from './viewer-layout.js';
+import { initAlnDock } from './aln-dock.js';
 
-export const COO_BOOT_BUILD = 2; // v2: no longer needs External Data to have started; v1: moved out of the page, no behaviour change
+export const COO_BOOT_BUILD = 3; // v3: Clash Review follows the Clash / Structure check mode; Structure check bottom panel (aln-dock.js, P10 A9b); v2: no longer needs External Data to have started; v1: moved out of the page, no behaviour change
 
 const $ = (id) => document.getElementById(id);
 
@@ -50,13 +53,8 @@ export function startCooLayers() {
     .then((m) => m.initBcfDock({ buttonId: 'coo-btn-bcf' }))
     .catch((err) => console.warn('[coo] bcf dock init failed', err));
 
-  // coordination: model diff (defines window.__cooDiff)
-  import('./coo-diff.js')
-    .then(() => {
-      const b = document.getElementById('coo-btn-diff');
-      b && b.addEventListener('click', () => window.__cooDiff?.openDiffDialog?.());
-    })
-    .catch((err) => console.warn('[coo] diff module init failed', err));
+  // Model Compare (coo-btn-diff, nav-compare, window.__cooDiff) is wired by
+  // coo-diff-boot.js since P9 C6.
 
   // coordination: model position panel (left dock; opened from
   // Settings > Models > "Reposition models" — no toolbar button)
@@ -207,10 +205,21 @@ export function initCooSections() {
     clsReviewBtn.addEventListener('click', async () => {
       document.getElementById('v3d-tools-menu')?.classList.add('closed');
       await ensureClashPanel(); // panel may not have been opened yet
+      // Structure check mode: the same button walks the findings (A9b)
+      const modeApi = clashSection?.__clsMode;
+      if (modeApi?.mode?.() === 'structure') {
+        const panel = await modeApi.structurePanel();
+        const on = panel ? await panel.toggleReview().catch((err) => { console.warn('[aln] review failed', err); return false; }) : false;
+        clsReviewBtn.toggleAttribute('active', !!on);
+        return;
+      }
       const on = await (window.__clsToggleReview ? window.__clsToggleReview() : Promise.resolve(false));
       clsReviewBtn.toggleAttribute('active', !!on);
     });
+    window.addEventListener('aln-review-toggled', (e) => clsReviewBtn.toggleAttribute('active', !!e.detail?.open));
   }
+  // Structure check bottom panel (Additional tools, P10 A9b)
+  try { initAlnDock({ ensureClashPanel, clashSection }); } catch (err) { console.warn('[aln] bottom panel failed to start', err); }
   {
     const builtins = ['top-intro-section', 'viewer-3d-section', 'tree-inspector-section']
       .map((id) => $(id)).filter(Boolean);

@@ -27,6 +27,9 @@ export function decisionEvents(items, federationId) {
   for (const it of items || []) {
     if (!it || !it.clashKey) continue;
     const payload = { pairKey: it.pairKey || "", num: it.num || 0, federationId: federationId || "" };
+    // structure check findings (P10): kind as context; the key ("aln:...")
+    // already tells them apart. Clash events stay as they were.
+    if (typeof it.kind === "string" && it.kind && it.kind !== "clash") payload.kind = it.kind;
     let any = false;
     if (typeof it.status === "string") { payload.status = it.status; any = true; }
     if (typeof it.comment === "string") { payload.comment = it.comment; any = true; }

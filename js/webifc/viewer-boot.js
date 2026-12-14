@@ -3,7 +3,7 @@
 // Role: the one module the page loads before src/main.js. It owns the
 // loader-screen log and the shared editor focus guard, then starts the
 // feature controllers in a fixed order.
-// Contract: loaded once by tools/ifc-viewer-audit.html as a module script,
+// Contract: loaded once by tools/ifcscope.html as a module script,
 // placed before main.js so every engine-ready listener exists before the
 // first model can load. It runs on import and exports only its build number.
 // Order:    1 watchEngineReady (External Data late attach)
@@ -11,16 +11,20 @@
 //           3 startCooLayers   (coordination data layers; main.js reads them)
 //           4 initExtBoot      (External Data; optional, may fail)
 //           5 initCooSections  (Issues, Clash, Relationships, project block)
-//           6 initSessionGuard (leave warning)
+//           6 initInsBoot      (Model Insights section and dock)
+//           7 initSessionGuard (leave warning)
 // Exposes:  window.log(message, type).
-// Rule:     a failed External Data start is reported and never stops 5 and 6.
+// Rule:     a failed External Data or Insights start is reported and never
+//           stops the steps after it.
 
 import { initQcpBoot } from './qcp-boot.js';
 import { startCooLayers, initCooSections } from './coo-boot.js';
 import { initSessionGuard } from './viewer-session-guard.js';
 import { watchEngineReady, initExtBoot, markExtUnavailable } from './ext-boot.js';
+import { initInsBoot } from './ins-boot.js';
+import { initDiffBoot } from './coo-diff-boot.js';
 
-export const VIEWER_BOOT_BUILD = 1; // v1: moved out of the page, no behaviour change
+export const VIEWER_BOOT_BUILD = 4; // v4: Add properties panel removed (P21 moves into the Attributes Explorer); v3: started it (prp-boot.js); v2: starts Model Insights (ins-boot.js); v1: moved out of the page, no behaviour change
 
 const $ = (id) => document.getElementById(id);
 
@@ -86,6 +90,12 @@ if (window.lucide && window.lucide.createIcons) window.lucide.createIcons();
 
   // ---- Issues, Clash, Relationships sections + project information block ----
   initCooSections();
+
+  // ---- Model Insights (left-nav section + Additional tools dock) ----
+  try { initInsBoot(); } catch (err) { console.error('[ins] Model Insights failed to start; the rest of the page continues.', err); }
+
+  // ---- Model Compare (left-nav section + Additional tools dock, P9 C6) ----
+  try { initDiffBoot(); } catch (err) { console.error('[cmp] Model Compare failed to start; the rest of the page continues.', err); }
 
   // ---- leave guard -------------------------------------------------
   // Central dirty bridge: any module can add/clear a reason. The

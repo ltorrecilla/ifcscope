@@ -1,3 +1,8 @@
+import { pendingSpecifications } from "./qcp-specifications.js";
+import { companionSummary } from "./qcp-companion-result.js";
+import { ruleDiagnostic } from "./qcp-check-policy.js";
+import { appliesToClass, isRootClass, ruleClassesFor } from "./qcp-relations.js";
+import { typedPropertyEntries } from "./qcp-values.js";
 // ============================================================
 // qcp-dashboard.js — global inspection + scoring + charts
 // ============================================================
@@ -33,13 +38,17 @@
 //       classMetrics: { [CLASS]: {checks, errors, score} }
 //     },
 //     failingGuids: { error: string[], warning: string[], info: string[] }
+//     failingByCategory: { ids, qcError, qcWarning, qcInfo }: GlobalId[]
+//     failingTargets:    { ids, qcError, qcWarning, qcInfo }:
+//                        [{ expressId, guid|null, className }], one per object
 //   }
 //
-// `failingGuids` is the bridge to qcp-auditviewer: feed a severity
-// bucket to the Outliner to highlight non-compliant elements in 3D.
+// `failingTargets` is the bridge to qcp-auditviewer: it keeps objects
+// whose GlobalId is duplicated or missing. The GlobalId buckets remain for
+// callers that only know GlobalIds.
 // ============================================================
 
-import { parseArgs, decodeIfcString, getPropertiesFromPset } from "./qcp-ifctext.js";
+import { parseArgs, decodeIfcString, getDirectAttributes } from "./qcp-ifctext.js";
 import { validateValue } from "./qcp-rules.js";
 import {
   buildRelIndex,
@@ -52,9 +61,13 @@ import {
 // Build the all-class element map: { [id]: {className, props} }.
 // Same gather as the table but across every class at once.
 // ------------------------------------------------------------
-function collectElementData(model) {
+export function collectElementData(model) {
   const { entities, allRels } = model;
   const elData = {};
+  // Enumeration precedes property joins: missing psets must not hide objects.
+  entities.forEach((entity, id) => {
+    if (!entity.type.startsWith("IFCREL")) elData[id] = { className: entity.type, props: isRootClass(entity.type) ? getDirectAttributes(entity) : {}, typedProps: {}, ambiguousProps: new Set() };
+  });
 
   allRels.forEach((relId) => {
     const rel = entities.get(relId);
@@ -94,13 +107,17 @@ function collectElementData(model) {
       const psetArgs = parseArgs(psetEnt.argsString);
       let psetName = psetArgs.length >= 3 ? decodeIfcString(psetArgs[2].replace(/^'|'$/g, "")) : "";
       if (psetName === "$") psetName = `[Unnamed ${psetEnt.type} #${psetEnt.id}]`;
-      const extracted = getPropertiesFromPset(psetEnt, psetName, entities);
+      const extracted = typedPropertyEntries(psetEnt, psetName, entities);
 
       relatedIds.forEach((rId) => {
         const target = entities.get(rId);
         if (!target) return;
-        if (!elData[rId]) elData[rId] = { className: target.type, props: {} };
-        Object.assign(elData[rId].props, extracted);
+        if (!elData[rId]) elData[rId] = { className: target.type, props: {}, typedProps: {}, ambiguousProps: new Set() };
+        const element=elData[rId];
+        for (const {key,value,display} of extracted) {
+          if (Object.keys(element.props).some(k=>k.toUpperCase() === key.toUpperCase())) element.ambiguousProps.add(key.toUpperCase());
+          element.props[key]=display; element.typedProps[key]=value;
+        }
       });
     });
   });
@@ -125,9 +142,9 @@ function guidOf(entities, elId, relIndex) {
 // runInspection — the pure global pass.
 // ------------------------------------------------------------
 export function runInspection(model, ruleSet, opts = {}) {
-  const rulesActive = opts.rulesActive !== false && !!(ruleSet && ruleSet.validationRules);
+  const rulesActive = opts.rulesActive !== false && !!(ruleSet && (ruleSet.specifications?.length || Object.keys(ruleSet.validationRules || {}).length));
   const qcheckActive =
-    opts.qcheckActive !== false && !!(ruleSet && ruleSet.qcheckRules && ruleSet.qcheckRules.length);
+    opts.qcheckActive !== false && !!(ruleSet?.companion || ruleSet?.qcheckRules?.length);
 
   const validationRules = ruleSet ? ruleSet.validationRules || {} : {};
   const qcheckRules = ruleSet ? ruleSet.qcheckRules || [] : [];
@@ -145,11 +162,20 @@ export function runInspection(model, ruleSet, opts = {}) {
   const qcWarning = new Set();
   const qcInfo = new Set();
   const bucketFor = (sev) => (sev === "Warning" ? failWarning : sev === "Info" ? failInfo : failError);
+  // Same split keyed by express id: one entry per failing OBJECT, so duplicate
+  // or missing GlobalIds still reach the 3D bridge (qcp-auditviewer targets).
+  const targets = { ids: new Map(), qcError: new Map(), qcWarning: new Map(), qcInfo: new Map() };
+  const addTarget = (category, elId, guid) => {
+    const expressId = Number(elId);
+    if (!Number.isFinite(expressId) || targets[category].has(expressId)) return;
+    targets[category].set(expressId, { expressId, guid: guid || null, className: entities.get(expressId)?.type || "" });
+  };
+  const qcCategory = (sev) => (sev === "Warning" ? "qcWarning" : sev === "Info" ? "qcInfo" : "qcError");
 
   // ----- IDS -----
   const ids = {
     active: rulesActive,
-    score: 100,
+    score: null,
     totalChecks: 0,
     mismatches: 0,
     missingValues: 0,
@@ -159,61 +185,126 @@ export function runInspection(model, ruleSet, opts = {}) {
   };
   const idsMetric = (cls) => (ids.classMetrics[cls] ||= { checks: 0, errors: 0 });
 
-  if (rulesActive) {
+  ids.specificationResults = rulesActive && ruleSet.specifications ? opts.idsEvaluation?.specifications || pendingSpecifications(ruleSet.specifications, elData) : [];
+  ids.specificationIssues = [];
+  if (rulesActive && ruleSet.specifications?.length) {
+    for (const spec of ids.specificationResults) {
+      const label = `${spec.id || spec.key}${spec.name ? " / " + spec.name : ""}`;
+      ids.specificationIssues.push(`${label}: ${spec.status} (${spec.presence}; ${spec.selected})`, ...[...spec.issues, ...(spec.warnings || [])].map(message => `${label}: ${message}`));
+      if (spec.presence_status === "fail") { ids.totalChecks++; ids.mismatches++; }
+      for (const entity of spec.entities) {
+        for (const check of entity.requirements) {
+          if (check.status === "unsupported") continue;
+          ids.totalChecks++; idsMetric(entity.className).checks++;
+          if (check.status === "fail") {
+            idsMetric(entity.className).errors++;
+            if (check.missing) { ids.missingValues++; ids.missingProps.add(check.target); }
+            else ids.mismatches++;
+          }
+        }
+        if (entity.status === "fail") {
+          const guid = guidOf(entities, entity.express_id);
+          if (guid) { failError.add(guid); idsFail.add(guid); }
+          addTarget("ids", entity.express_id, guid);
+        }
+      }
+    }
+    ids.score = ids.totalChecks ? Math.round(100 * (ids.totalChecks - ids.mismatches - ids.missingValues) / ids.totalChecks) : null;
+  } else if (rulesActive) {
+    // Elementplan (class / pset / property sheet): the only rule source left
+    // without IDS specifications. Its rows name a class for all its subtypes
+    // when the rule set says so (validationSubtypes). Each rule class becomes
+    // one result in the specification-result shape, so the Quality Report
+    // rows, the evidence index and the 3D actions treat it like an IDS
+    // specification. It never counts towards the IDS score (no worker run).
+    const subtypes = !!ruleSet.validationSubtypes;
+    const planResults = new Map(); // rule class -> specification-like result
+    const planResult = (ruleCls) => {
+      if (!planResults.has(ruleCls)) {
+        planResults.set(ruleCls, {
+          key: `elementplan:${ruleCls}`, id: ruleCls,
+          name: tt("qcpElementplanRule", "Elementplan: {cls}", { cls: ruleCls }),
+          status: "pass", coverage_complete: false, selected: 0,
+          presence: "", issues: [], warnings: [], entities: [],
+        });
+      }
+      return planResults.get(ruleCls);
+    };
+
     Object.keys(elData).forEach((elId) => {
       const el = elData[elId];
       const cls = el.className.toUpperCase();
-      const rulesForClass = validationRules[cls];
-      if (!rulesForClass) return;
+      const ruleClasses = ruleClassesFor(validationRules, cls, subtypes);
+      if (!ruleClasses.length) return;
       let elFailed = false;
 
-      Object.keys(rulesForClass).forEach((reqPset) => {
-        let psetExists = false;
-        Object.keys(rulesForClass[reqPset]).forEach((reqProp) => {
-          ids.totalChecks++;
-          idsMetric(cls).checks++;
-          const colKey = `${reqPset}:::${reqProp}`;
-          const ruleObj = rulesForClass[reqPset][reqProp];
-          const actualKey = Object.keys(el.props).find((k) => k.toUpperCase() === colKey.toUpperCase());
+      for (const ruleCls of ruleClasses) {
+        const rulesOfClass = validationRules[ruleCls];
+        const failedReqs = [];
+        Object.keys(rulesOfClass).forEach((reqPset) => {
+          let psetExists = false;
+          Object.keys(rulesOfClass[reqPset]).forEach((reqProp) => {
+            ids.totalChecks++;
+            idsMetric(cls).checks++;
+            const colKey = `${reqPset}:::${reqProp}`;
+            const ruleObj = rulesOfClass[reqPset][reqProp];
+            const actualKey = Object.keys(el.props).find((k) => k.toUpperCase() === colKey.toUpperCase());
 
-          if (!actualKey) {
-            ids.missingProps.add(`[${cls}] ${reqPset} -> ${reqProp}`);
-            if (ruleObj.minOccurs === "required") {
-              ids.missingValues++;
-              idsMetric(cls).errors++;
-              elFailed = true;
+            if (!actualKey) {
+              ids.missingProps.add(`[${cls}] ${reqPset} -> ${reqProp}`);
+              if (ruleObj.minOccurs === "required") {
+                ids.missingValues++;
+                idsMetric(cls).errors++;
+                elFailed = true;
+                failedReqs.push({ status: "fail", target: colKey, missing: true, message: `${reqPset}.${reqProp}: missing` });
+              }
+            } else {
+              psetExists = true;
+              const val = el.props[actualKey];
+              if (!validateValue(val, ruleObj)) {
+                const valStr = String(val ?? "").trim();
+                const missing = (!valStr || valStr === "-") && ruleObj.minOccurs === "required";
+                idsMetric(cls).errors++;
+                elFailed = true;
+                if (missing) ids.missingValues++;
+                else ids.mismatches++;
+                failedReqs.push({ status: "fail", target: actualKey, missing, message: `${reqPset}.${reqProp}: ${valStr || "empty"}` });
+              }
             }
-          } else {
-            psetExists = true;
-            const val = el.props[actualKey];
-            if (!validateValue(val, ruleObj)) {
-              const valStr = String(val || "").trim();
-              idsMetric(cls).errors++;
-              elFailed = true;
-              if ((!valStr || valStr === "-") && ruleObj.minOccurs === "required") ids.missingValues++;
-              else ids.mismatches++;
-            }
-          }
+          });
+          if (!psetExists) ids.missingPsets.add(`[${cls}] (${reqPset})`);
         });
-        if (!psetExists) ids.missingPsets.add(`[${cls}] (${reqPset})`);
-      });
+
+        const result = planResult(ruleCls);
+        result.selected++;
+        if (failedReqs.length) result.status = "fail";
+        result.entities.push({
+          express_id: Number(elId), globalId: guidOf(entities, elId) || null, className: cls,
+          status: failedReqs.length ? "fail" : "pass", requirements: failedReqs,
+        });
+      }
 
       if (elFailed) {
         const g = guidOf(entities, elId);
         if (g) { failError.add(g); idsFail.add(g); } // IDS failures are treated as errors
+        addTarget("ids", elId, g);
       }
     });
+    ids.specificationResults = [...planResults.values()];
 
     const totalErr = ids.mismatches + ids.missingValues;
-    ids.score = ids.totalChecks > 0 ? Math.max(0, Math.round(((ids.totalChecks - totalErr) / ids.totalChecks) * 100)) : 100;
+    ids.score = ids.totalChecks > 0 ? Math.max(0, Math.round(((ids.totalChecks - totalErr) / ids.totalChecks) * 100)) : null;
   } else {
     ids.score = 0;
   }
 
   // ----- QCheck -----
-  const qc = {
+  let qc = {
     active: qcheckActive,
-    score: 100,
+    score: null,
+    coverage_complete: true,
+    diagnostics: [],
+    ruleResults: [],
     totalChecks: 0,
     errors: 0,
     warnings: 0,
@@ -227,12 +318,29 @@ export function runInspection(model, ruleSet, opts = {}) {
   };
   const qcMetric = (cls) => (qc.classMetrics[cls] ||= { checks: 0, errors: 0 });
 
-  if (qcheckActive) {
+  if (qcheckActive && ruleSet.companion) {
+    qc = companionSummary(ruleSet.companion, opts.companionEvaluation);
+    for (const rule of qc.ruleResults) for (const entity of rule.entities || []) {
+      if (entity.status !== "fail") continue;
+      const severity = rule.severity === "warning" ? "Warning" : rule.severity === "info" ? "Info" : "Error";
+      addTarget(qcCategory(severity), entity.express_id, entity.global_id);
+      if (!entity.global_id) continue;
+      bucketFor(severity).add(entity.global_id);
+      (severity === "Warning" ? qcWarning : severity === "Info" ? qcInfo : qcError).add(entity.global_id);
+    }
+  } else if (qcheckActive) {
     const relIndex = buildRelIndex(entities);
     const guidCounts = buildGuidCounts(entities, relIndex);
     const uniquenessMaps = buildUniquenessMaps(elData, qcheckRules);
     const ctx = { entities, relIndex, elData, guidCounts, uniquenessMaps };
 
+    const blocked = new Map();
+    qcheckRules.forEach((rule,index) => {
+      const issue = ruleDiagnostic(rule);
+      const result = { key: `qcheck:${index}`, rule_id: rule.rule_id, status: issue?.status || "not_applicable", coverage_complete: !issue || issue.status === "disabled", selected: 0, passed: 0, failed: 0, not_applicable: 0, entities: [] };
+      qc.ruleResults.push(result);
+      if (issue) { blocked.set(rule, issue); qc.diagnostics.push({ rule_id: rule.rule_id, ...issue }); if (issue.status !== "disabled") qc.coverage_complete = false; }
+    });
     Object.keys(elData).forEach((elIdStr) => {
       const elId = parseInt(elIdStr, 10);
       const el = elData[elIdStr];
@@ -240,12 +348,23 @@ export function runInspection(model, ruleSet, opts = {}) {
 
       const applicable = qcheckRules.filter((r) => {
         if (!r.entity) return false;
-        const re = r.entity.toUpperCase();
-        return re === "IFCROOT" || re === elClass;
+        if (blocked.has(r)) return false;
+        return appliesToClass(r,elClass);
       });
 
       applicable.forEach((rule) => {
         const v = evaluateQcRule(rule, elId, ctx);
+        const result = qc.ruleResults[qcheckRules.indexOf(rule)];
+        result.selected++;
+        // Express IDs are the evidence identity within this single-model run.
+        // A duplicated or missing GlobalId must never merge object verdicts.
+        result.entities.push({element_id:elId,global_id:relIndex.globalIds.get(elId) || null,status:v.status || (v.counted ? v.failed ? "fail" : "pass" : "not_applicable"),severity:v.severity,message:v.label || null});
+        if (!v.counted && v.status === "not_applicable") result.not_applicable++;
+        if (["invalid", "unsupported", "error"].includes(v.status)) {
+          result.status = v.status; result.coverage_complete = false; qc.coverage_complete = false;
+          qc.diagnostics.push({ rule_id: rule.rule_id, element_id: elId, ...v }); return;
+        }
+        if (v.counted) { result[v.failed ? "failed" : "passed"]++; if (result.coverage_complete) result.status = result.failed ? "fail" : "pass"; }
         if (v.category === "skip" || !v.counted) {
           if (!v.counted) return;
         }
@@ -269,6 +388,7 @@ export function runInspection(model, ruleSet, opts = {}) {
         }
 
         const g = guidOf(entities, elId, relIndex);
+        addTarget(qcCategory(v.severity), elId, g);
         if (g) {
           bucketFor(v.severity).add(g);
           const qb = v.severity === "Warning" ? qcWarning : v.severity === "Info" ? qcInfo : qcError;
@@ -277,16 +397,30 @@ export function runInspection(model, ruleSet, opts = {}) {
       });
     });
 
-    qc.score = qc.totalChecks > 0 ? Math.max(0, Math.round(((qc.totalChecks - qc.errors) / qc.totalChecks) * 100)) : 100;
+    qc.score = qc.totalChecks > 0 ? Math.max(0, Math.round(((qc.totalChecks - qc.errors - qc.warnings - qc.infos) / qc.totalChecks) * 100)) : null;
   } else {
     qc.score = 0;
   }
 
+  qc.evaluated_score = qc.score;
+  if (!qc.coverage_complete) qc.score = null;
+  qc.diagnostics.forEach(d => qc.issues.add(`[${d.status}] ${d.rule_id || "QCheck"}: ${d.label || d.message}`));
+  // Only completed worker evaluations can establish standard coverage. The
+  // legacy preview and Elementplan map never become conformance results.
+  ids.coverage_complete = !!opts.idsEvaluation && ids.specificationResults.length > 0 && ids.specificationResults.every(s => s.coverage_complete);
+  ids.evaluated_score = ids.score;
+  if (!ids.coverage_complete) ids.score = null;
+  else {
+    // The standard score counts independent specification verdicts, including
+    // verified prohibited-empty populations, not a flattened property total.
+    const counted = ids.specificationResults.filter(s => ["pass", "fail"].includes(s.status));
+    ids.score = counted.length ? Math.round(100 * counted.filter(s => s.status === "pass").length / counted.length) : null;
+  }
   // finalize per-class scores + convert sets to sorted arrays
   const finalizeMetrics = (m) => {
     Object.keys(m).forEach((cls) => {
       const x = m[cls];
-      x.score = x.checks > 0 ? Math.max(0, Math.round(((x.checks - x.errors) / x.checks) * 100)) : 100;
+      x.score = x.checks > 0 ? Math.max(0, Math.round(((x.checks - x.errors) / x.checks) * 100)) : null;
     });
     return m;
   };
@@ -319,6 +453,8 @@ export function runInspection(model, ruleSet, opts = {}) {
       qcWarning: sortedArr(qcWarning),
       qcInfo: sortedArr(qcInfo),
     },
+    // the same split per failing object: [{ expressId, guid, className }]
+    failingTargets: Object.fromEntries(Object.entries(targets).map(([k, m]) => [k, [...m.values()]])),
   };
 }
 
@@ -356,9 +492,9 @@ function collapsibleList(title, items) {
 }
 
 function scoreCard(label, sec, active, extraCounters, lists) {
-  const pct = active ? `${sec.score}%` : "N/A";
-  const col = active ? scoreColor(sec.score) : "#94a3b8";
-  const width = active ? sec.score : 0;
+  const pct = active && sec.score !== null ? `${sec.score}%` : "N/A";
+  const col = active && sec.score !== null ? scoreColor(sec.score) : "#94a3b8";
+  const width = active && sec.score !== null ? sec.score : 0;
   return `
     <div class="qcp-dash-card" style="flex:1;min-width:240px;padding:14px;border:1px solid var(--viewer-data-border, #e2e8f0);border-radius:8px;background:var(--viewer-data-surface, #fff);">
       <div style="display:flex;justify-content:space-between;align-items:baseline;">
@@ -369,6 +505,7 @@ function scoreCard(label, sec, active, extraCounters, lists) {
         <div style="height:100%;width:${width}%;background:${col};border-radius:999px;transition:width .3s;"></div>
       </div>
       ${active ? extraCounters : `<p style="font-size:12px;color:var(--viewer-data-muted, #94a3b8);font-style:italic;">${esc(tt("qrNotLoaded", "Not loaded."))}</p>`}
+      ${active && !sec.coverage_complete ? `<p>${esc(tt("qcpCoveragePartial", "Incomplete coverage; this is not a compliance result."))}</p>` : ""}
       ${active ? lists : ""}
     </div>`;
 }
@@ -403,7 +540,7 @@ export function renderDashboard(report, container, opts = {}) {
       <span style="color:var(--viewer-data-error, #ef4444);">${esc(tt("qrNMismatches", "{n} Mismatches", { n: ids.mismatches }))}</span>
       <span style="color:var(--viewer-data-warning, #f59e0b);">${esc(tt("qrNMissingValues", "{n} Missing Values", { n: ids.missingValues }))}</span>
     </div>`;
-  const idsLists = collapsibleList(tt("qrMissingPsets", "Missing Psets"), ids.missingPsets) + collapsibleList(tt("qrMissingProps", "Missing Properties"), ids.missingProps);
+  const idsLists = collapsibleList(tt("qcpSpecificationResults", "Specification results"), ids.specificationIssues || []) + collapsibleList(tt("qrMissingPsets", "Missing Psets"), ids.missingPsets) + collapsibleList(tt("qrMissingProps", "Missing Properties"), ids.missingProps);
 
   const qcCounters = `
     <div style="display:flex;gap:12px;font-size:12px;margin-top:4px;flex-wrap:wrap;">
@@ -459,6 +596,132 @@ export function runAndRender(model, ruleSet, container, opts = {}) {
 //  ctx = { meta, ruleSet, fileName, rulesFileName }
 //  Per-class bar names call window.jumpToClass(cls) (set by the shell).
 // ============================================================
+// ------------------------------------------------------------
+// Federation: one report for the score cards from per-model reports
+// [{ label, report, missing }]. Counts add up; lists name their model.
+// Coverage holds only if every model was read and fully evaluated. The IDS
+// score counts the specification verdicts of every model, as for one model.
+// ------------------------------------------------------------
+export function mergeReports(parts) {
+  const ok = (parts || []).filter((p) => p.report);
+  const incomplete = (parts || []).some((p) => p.missing || !p.report);
+  const sum = (sec, key) => ok.reduce((n, p) => n + (p.report[sec][key] || 0), 0);
+  const union = (sec, key, named = false) => [...new Set(ok.flatMap((p) =>
+    (p.report[sec][key] || []).map((v) => (named ? `${p.label}: ${v}` : v))))].sort();
+  const metrics = (sec) => {
+    const out = {};
+    for (const p of ok) for (const [cls, m] of Object.entries(p.report[sec].classMetrics || {})) {
+      const x = (out[cls] ||= { checks: 0, errors: 0 });
+      x.checks += m.checks; x.errors += m.errors;
+    }
+    for (const x of Object.values(out)) x.score = x.checks > 0 ? Math.max(0, Math.round(((x.checks - x.errors) / x.checks) * 100)) : null;
+    return out;
+  };
+  const ids = {
+    active: ok.some((p) => p.report.ids.active),
+    totalChecks: sum("ids", "totalChecks"), mismatches: sum("ids", "mismatches"), missingValues: sum("ids", "missingValues"),
+    missingPsets: union("ids", "missingPsets"), missingProps: union("ids", "missingProps"),
+    classMetrics: metrics("ids"), specificationIssues: union("ids", "specificationIssues", true),
+    specificationResults: ok.flatMap((p) => p.report.ids.specificationResults || []),
+  };
+  ids.coverage_complete = !incomplete && ok.length > 0 && ok.every((p) => p.report.ids.coverage_complete);
+  ids.evaluated_score = ids.totalChecks ? Math.round((100 * (ids.totalChecks - ids.mismatches - ids.missingValues)) / ids.totalChecks) : null;
+  const counted = ids.specificationResults.filter((s) => ["pass", "fail"].includes(s.status));
+  ids.score = ids.coverage_complete && counted.length ? Math.round((100 * counted.filter((s) => s.status === "pass").length) / counted.length) : null;
+
+  const qcheck = {
+    active: ok.some((p) => p.report.qcheck.active),
+    totalChecks: sum("qcheck", "totalChecks"), errors: sum("qcheck", "errors"), warnings: sum("qcheck", "warnings"), infos: sum("qcheck", "infos"),
+    orphanCount: sum("qcheck", "orphanCount"), elevCount: sum("qcheck", "elevCount"),
+    missingPsets: union("qcheck", "missingPsets"), issues: union("qcheck", "issues", true), spatialIssues: union("qcheck", "spatialIssues", true),
+    classMetrics: metrics("qcheck"), ruleResults: [], diagnostics: [],
+  };
+  qcheck.coverage_complete = !incomplete && ok.length > 0 && ok.every((p) => p.report.qcheck.coverage_complete !== false);
+  const qcFailed = qcheck.errors + qcheck.warnings + qcheck.infos;
+  qcheck.evaluated_score = qcheck.totalChecks ? Math.max(0, Math.round((100 * (qcheck.totalChecks - qcFailed)) / qcheck.totalChecks)) : null;
+  qcheck.score = qcheck.coverage_complete ? qcheck.evaluated_score : null;
+  return { ids, qcheck, federated: true, models: (parts || []).map((p) => ({ modelId: p.modelId, label: p.label, missing: !p.report })) };
+}
+
+// ------------------------------------------------------------
+// Rule results (qcp-evidence rules) as report rows. Each row carries
+// data-rule-key; class chips (data-rule-class) open the explorer on the
+// rule, data-rule-act="select" / "isolate" act in 3D (wired in qcp-boot).
+// ------------------------------------------------------------
+const STATUS_STYLE = {
+  pass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  not_applicable: "bg-slate-50 text-slate-500 border-slate-200",
+  disabled: "bg-slate-50 text-slate-400 border-slate-200",
+  pending: "bg-slate-50 text-slate-500 border-slate-200",
+  notEvaluated: "bg-amber-50 text-amber-800 border-amber-300",
+};
+const FAIL_STYLE = {
+  error: "bg-red-50 text-red-700 border-red-200",
+  warning: "bg-amber-50 text-amber-700 border-amber-200",
+  info: "bg-sky-50 text-sky-700 border-sky-200",
+};
+export function ruleResultsHtml(rules) {
+  if (!rules || !rules.length) return "";
+  const chip = (rule) => {
+    if (rule.status === "fail") return [FAIL_STYLE[rule.severity] || FAIL_STYLE.error, tt("qcpStatusFail", "Fail")];
+    if (rule.status === "pass") return [STATUS_STYLE.pass, tt("qcpStatusPass", "Pass")];
+    if (rule.status === "not_applicable") return [STATUS_STYLE.not_applicable, tt("qcpStatusNa", "Not applicable")];
+    if (rule.status === "disabled") return [STATUS_STYLE.disabled, tt("qcpStatusDisabled", "Disabled")];
+    return [STATUS_STYLE.notEvaluated, tt("qcpStatusNotEvaluated", "Not evaluated")];
+  };
+  const btn = "px-1.5 py-0.5 rounded border border-slate-300 text-[10px] text-slate-600 hover:border-accent hover:text-accent";
+  return rules.map((rule) => {
+    const [cls, label] = chip(rule);
+    const sevNote = rule.source === "qcheck" ? ` · ${esc(tt("qcpSeverity" + rule.severity.charAt(0).toUpperCase() + rule.severity.slice(1), rule.severity))}` : "";
+    const counts = esc(tt("qcpRuleCounts", "{failed} of {selected} failed", { failed: rule.failed, selected: rule.selected }));
+    const classes = (rule.classes || []).slice(0, 6).map((c) =>
+      `<button type="button" data-rule-class="${esc(c.className)}" class="${btn}" title="${esc(tt("qcpRuleOpenClass", "Show these elements in the Attributes Explorer"))}">${esc(c.className)} ${c.count}</button>`).join("");
+    const more = (rule.classes || []).length > 6 ? `<span class="text-[10px] text-slate-400">+${rule.classes.length - 6}</span>` : "";
+    const actions = rule.elementCount
+      ? `<button type="button" data-rule-act="select" class="${btn}">${esc(tt("qcpRuleSelect", "Select in 3D"))}</button>` +
+        `<button type="button" data-rule-act="isolate" class="${btn}">${esc(tt("qcpRuleIsolate", "Isolate in 3D"))}</button>`
+      : "";
+    const note = !rule.coverage_complete && rule.message ? `<p class="text-[11px] text-amber-700 mt-0.5">${esc(rule.message)}</p>` : "";
+    return `<div class="qcp-rule-row border border-slate-200 rounded px-2 py-1 mt-1" data-rule-key="${esc(rule.key)}">
+      <div class="flex items-center gap-2 text-[12px] min-w-0">
+        <span class="border rounded px-1.5 text-[10px] font-bold shrink-0 ${cls}">${esc(label)}</span>
+        <span class="font-semibold text-slate-800 truncate min-w-0" title="${esc(rule.id ? rule.id + " / " + rule.label : rule.label)}">${esc(rule.label)}</span>
+      </div>
+      <div class="text-[11px] text-slate-500">${counts}${sevNote}</div>
+      ${rule.models && rule.models.length > 1 ? `<div class="text-[10px] text-slate-400 truncate" title="${esc(rule.models.map((m) => m.label + ": " + m.failed + "/" + m.selected).join(" · "))}">${esc(rule.models.map((m) => m.label + ": " + m.failed + "/" + m.selected).join(" · "))}</div>` : ""}
+      ${classes || actions ? `<div class="flex flex-wrap items-center gap-1 mt-1">${classes}${more}${actions}</div>` : ""}
+      ${note}
+    </div>`;
+  }).join("");
+}
+
+// Loaded rules files, one row per part, each removable (data-rules-clear).
+function rulesPartsHtml(ruleSet, binding) {
+  if (!ruleSet) return "";
+  const rm = (part) => `<button type="button" data-rules-clear="${part}" class="ml-1 text-slate-400 hover:text-red-600 font-bold" title="${esc(tt("qcpRulesRemove", "Remove this file"))}">×</button>`;
+  const row = (label, name, extra, part) => `<div class="flex items-center gap-1 text-[11px]">
+    <span class="text-slate-500 shrink-0">${esc(label)}</span>
+    <span class="font-semibold text-slate-800 truncate" title="${esc(name)}">${esc(name || "-")}</span>
+    ${extra ? `<span class="text-slate-500 truncate" title="${esc(extra)}">· ${esc(extra)}</span>` : ""}
+    <span class="ml-auto">${rm(part)}</span></div>`;
+  const bindingText = !binding ? "" : {
+    "model-only": tt("qcpBindingModelOnly", "model checks only"),
+    "missing-ids": tt("qcpBindingMissingIds", "IDS file not loaded"),
+    pending: tt("qcpBindingPending", "checking binding…"),
+    verified: tt("qcpBindingVerified", "bound to the IDS"),
+    failed: tt("qcpBindingFailed", "binding failed: {msg}", { msg: binding.message }),
+  }[binding.state];
+  let html = "";
+  if (ruleSet.idsBytes) html += row(tt("qcpRulesPartIds", "IDS:"), ruleSet.idsFileName, "", ruleSet.companion ? "ids" : "all");
+  if (ruleSet.companion) {
+    const label = `QCheck v${ruleSet.companion.format_version}, rev ${ruleSet.companion.revision}:`;
+    html += row(label, ruleSet.companionFileName, bindingText, ruleSet.idsBytes ? "companion" : "all");
+  }
+  if (!ruleSet.idsBytes && !ruleSet.companion) html += row(tt("qcpRulesPartLegacy", "Rules:"), ctxName(ruleSet), ruleSet.format || "", "all");
+  return html;
+}
+const ctxName = (ruleSet) => ruleSet.fileName || ruleSet.projectTitle || "";
+
 export function fillQualityReport(report, ctx = {}) {
   if (typeof document === "undefined") return;
   const g = (id) => document.getElementById(id);
@@ -488,7 +751,12 @@ export function fillQualityReport(report, ctx = {}) {
   setText(g("qr-rule-type"), ruleSet ? ruleSet.format : tt("qrNone", "None"));
   setText(g("qr-unique-specs"), ruleSet ? ruleSet.uniqueSpecsCount : 0);
   setText(g("qr-unique-reqs"), ruleSet ? ruleSet.uniqueReqsCount : 0);
-  setText(g("qr-qcheck-rules"), ruleSet ? ruleSet.qcheckRules.length : 0);
+  setText(g("qr-qcheck-rules"), ruleSet?.companion?.rules.length ?? ruleSet?.qcheckRules?.length ?? 0);
+  const partsEl = g("qr-rules-parts");
+  if (partsEl) partsEl.innerHTML = rulesPartsHtml(ruleSet ? { ...ruleSet, fileName: ruleSet.fileName || ctx.rulesFileName } : null, ctx.binding || null);
+  const evRules = ctx.evidence?.rules || [];
+  const idsRows = ruleResultsHtml(evRules.filter((r) => r.source === "ids"));
+  const qcRows = ruleResultsHtml(evRules.filter((r) => r.source === "qcheck"));
 
   // ---- collapsible list (details + readonly textarea), matching PoC ----
   const renderCollapsible = (title, arr, colorClass) => {
@@ -517,12 +785,14 @@ export function fillQualityReport(report, ctx = {}) {
     if (idsLists) idsLists.innerHTML = `<p class="text-[12px] text-slate-500 italic">${esc(tt("qrNoIdsRules", "No IDS rules loaded."))}</p>`;
   } else {
     const c = tone(ids.score);
-    if (idsBar) { idsBar.style.width = `${ids.score}%`; idsBar.className = `h-2.5 rounded-full transition-all duration-1000 ease-out bg-${c}`; }
-    if (idsPct) { idsPct.textContent = `${ids.score}%`; idsPct.className = `text-xl font-bold text-${c}`; }
+    if (idsBar) { idsBar.style.width = ids.score === null ? "0%" : `${ids.score}%`; idsBar.className = `h-2.5 rounded-full transition-all duration-1000 ease-out bg-${c}`; }
+    if (idsPct) { idsPct.textContent = ids.score === null ? "N/A" : `${ids.score}%`; idsPct.className = `text-xl font-bold text-${c}`; }
     if (idsErrText) idsErrText.classList.remove("hidden");
     setText(g("qr-ids-mismatches"), tt("qrNMismatches", "{n} Mismatches", { n: ids.mismatches }));
     setText(g("qr-ids-missing-vals"), tt("qrNMissingValues", "{n} Missing Values", { n: ids.missingValues }));
+    // per-specification rows when the evidence index has them; plain list otherwise
     if (idsLists) idsLists.innerHTML =
+      (idsRows || renderCollapsible(tt("qcpSpecificationResults", "Specification results"), ids.specificationIssues || [], "text-slate-800")) +
       renderCollapsible(tt("qrMissingPsets", "Missing Psets"), ids.missingPsets, "text-slate-800") +
       renderCollapsible(tt("qrMissingProps", "Missing Properties"), ids.missingProps, "text-slate-800");
   }
@@ -535,23 +805,29 @@ export function fillQualityReport(report, ctx = {}) {
     if (qcErrText) qcErrText.classList.add("hidden");
     if (qcLists) qcLists.innerHTML = `<p class="text-[12px] text-blue-400 italic">${esc(tt("qrNoQcheckRules", "No QCheck rules loaded."))}</p>`;
   } else {
-    if (qcBar) qcBar.style.width = `${qc.score}%`;
-    if (qcPct) { qcPct.textContent = `${qc.score}%`; qcPct.className = "text-xl font-bold text-blue-900"; }
+    if (qcBar) qcBar.style.width = qc.score === null ? "0%" : `${qc.score}%`;
+    if (qcPct) { qcPct.textContent = qc.score === null ? "N/A" : `${qc.score}%`; qcPct.className = "text-xl font-bold text-blue-900"; }
     if (qcErrText) qcErrText.classList.remove("hidden");
     setText(g("qr-qc-errors"), tt("qrNErrors", "{n} Errors", { n: qc.errors }));
     setText(g("qr-qc-warns"), tt("qrNWarnings", "{n} Warnings", { n: qc.warnings }));
     setText(g("qr-qc-infos"), tt("qrNInfo", "{n} Info", { n: qc.infos }));
     if (qcLists) qcLists.innerHTML =
+      qcRows +
       renderCollapsible(tt("qrMissingPsets", "Missing Psets"), qc.missingPsets, "text-blue-900") +
-      renderCollapsible(tt("qrMissingProps", "Missing Properties"), qc.issues, "text-blue-900");
+      renderCollapsible(tt("qcpCheckIssues", "Check issues and diagnostics"), qc.issues, "text-blue-900") +
+      (ruleSet?.companion ? "" : `<p>${esc(tt("qcpQcheckLegacyBoundary", "Legacy QCheck: same-object conditions and fixed cross-property templates are supported. Ambiguous references remain errors; legacy elevation rules require explicit migration."))}</p>`);
   }
 
+  if (ids.active && !ids.coverage_complete && g("qr-ids-lists")) g("qr-ids-lists").insertAdjacentHTML("afterbegin", `<p>${esc(tt("qcpCoveragePartial", "Incomplete coverage; this is not a compliance result."))}</p>`);
+  if (qc.active && !qc.coverage_complete && qcLists) qcLists.insertAdjacentHTML("afterbegin", `<p>${esc(tt("qcpCoveragePartial", "Incomplete coverage; this is not a compliance result."))}</p>`);
   // ---- Spatial Integrity card ----
   setText(g("qc-orphan-count"), qc.active ? qc.orphanCount : 0);
   setText(g("qc-elev-count"), qc.active ? qc.elevCount : 0);
   const spatial = g("qc-spatial-lists");
   if (spatial) {
-    if (qc.active && qc.spatialIssues.length > 0) {
+    if (qc.active && !qc.coverage_complete) {
+      spatial.textContent = tt("qcpCoveragePartial", "Incomplete coverage; this is not a compliance result.");
+    } else if (qc.active && qc.spatialIssues.length > 0) {
       spatial.innerHTML = renderCollapsible(tt("qrSpatialErrors", "Spatial Errors"), qc.spatialIssues, "text-red-600");
     } else {
       spatial.innerHTML = `<p class="text-[12px] text-emerald-600 italic mt-2">${esc(tt("qrNoSpatial", "No spatial issues detected."))}</p>`;

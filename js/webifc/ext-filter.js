@@ -35,7 +35,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 const PAGE = 20;
 
@@ -714,7 +714,15 @@ export class ExtFilter {
     const v = this._viewer();
     if (!v) return;
     await this._ensureLocalIds();
-    if (!this.colors.size) { await v.clearColor(); return; }
+    const owner = window.__paintOwner;
+    if (!this.colors.size) {
+      await v.clearColor();
+      owner?.release?.("ext");
+      return;
+    }
+    // One painter at a time (classifier plan S7): the previous painter
+    // (classifier, Filter, clash, compare) switches off first.
+    await owner?.claim?.("ext", () => this._releaseColors());
     const groups = [];
     for (const [k, color] of this.colors) {
       const gs = this._groupsForKeys([k]);
@@ -725,5 +733,14 @@ export class ExtFilter {
       }
     }
     await v.color(groups, "#d4d4d8"); // grey base coat, same family as the native filter
+  }
+
+  // Paint-owner release: another tool paints now. Ext colours go and the
+  // colour chips show "original" again.
+  async _releaseColors() {
+    this.colors.clear();
+    this.paletteOpenKey = null;
+    if (this.content && this.content.childElementCount) this.render();
+    await this._viewer()?.clearColor?.();
   }
 }

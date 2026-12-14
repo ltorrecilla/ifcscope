@@ -1,3 +1,9 @@
+import { pendingSpecifications } from "./qcp-specifications.js";
+import { collectElementData } from "./qcp-dashboard.js";
+import { buildRelIndex, buildGuidCounts, buildUniquenessMaps, evaluateQcRule } from "./qcp-relindex.js";
+import { ruleDiagnostic, diagnostic } from "./qcp-check-policy.js";
+import { appliesToClass, rulesForClass } from "./qcp-relations.js";
+import { overlayProperty } from "./qcp-values.js";
 // ============================================================
 // qcp-audittable.js — Tabulator audit grid controller
 // ============================================================
@@ -26,7 +32,14 @@
 //   .setFilterIssuesOnly(bool)
 //   .undo() / .redo()
 //   .isDirty()                        // any pending edits/deletions
-//   .getModifiedIfc()                 // -> string (replayed original)
+//   .getModifiedIfc()                 // -> string (replayed original + additions, P21 N4)
+//   .lastAdditionReport               // -> { written, refused: [{ elementId, pset, name, reason }] } of the last call
+//   .addColumn(pset, name)            // -> { key } | { problem } (P21 N1, qcp-addcols)
+//   .removeAddedColumn(key) / .addedColumns()
+//   .planImport(workbook, XLSX)       // -> { changes, newColumns, report } (P21 N3, qcp-import)
+//   .applyImport(plan)                // -> values set, one undo step
+//   .getAdditions()                   // -> [{ elementId, globalId, pset, name, value }]
+//                                     //    values typed where the property is missing (P21 N2)
 //   .getExportRows()                  // -> array of plain row objects
 //   .destroy()
 //
@@ -55,6 +68,12 @@ import {
   DIRECT_ATTR_PSET,
 } from "./qcp-ifctext.js";
 import { validateValue } from "./qcp-rules.js";
+import { findingsFor, evidenceKey } from "./qcp-evidence.js";
+import { newColumnProblem, createAddedColumns, columnKey } from "./qcp-addcols.js";
+import { readPropertySheet } from "./prp-sheet.js";
+import { PRP_RULES } from "./prp-rules.js";
+import { PRP_TYPES, indexModel, planChanges, writeChanges } from "./prp-write-core.js";
+import { OPEN_RULES, explorerRules, planImport as planImportCore } from "./qcp-import.js";
 
 // Funnel icon for the Excel-style per-column header filter.
 const FUNNEL_SVG =
@@ -84,6 +103,10 @@ const SECURITY_BLACKLIST = {
   propertyPatterns: [/storey/i, /level/i, /opening\s*id/i, /layer/i, /omniclass/i],
 };
 
+// P21 D74: values in standard Pset_*Common sets may be edited (FireRating,
+// LoadBearing...); the protected property names inside them stay locked.
+const OPEN_COMMON = /^Pset_.*Common$/i;
+
 export function isColumnLocked(colKey) {
   if (!colKey) return false;
   if (SECURITY_BLACKLIST.systemCols.includes(colKey)) return true;
@@ -91,7 +114,7 @@ export function isColumnLocked(colKey) {
     const [pset, prop] = colKey.split(":::");
     if (SECURITY_BLACKLIST.exactPsets.some((p) => p.toLowerCase() === pset.toLowerCase()))
       return true;
-    if (SECURITY_BLACKLIST.psetPatterns.some((rx) => rx.test(pset))) return true;
+    if (!OPEN_COMMON.test(pset) && SECURITY_BLACKLIST.psetPatterns.some((rx) => rx.test(pset))) return true;
     if (SECURITY_BLACKLIST.exactProperties.some((p) => p.toLowerCase() === prop.toLowerCase()))
       return true;
     if (SECURITY_BLACKLIST.propertyPatterns.some((rx) => rx.test(prop))) return true;
@@ -103,7 +126,7 @@ export function isPsetLocked(psetName) {
   if (!psetName) return false;
   if (SECURITY_BLACKLIST.exactPsets.some((p) => p.toLowerCase() === psetName.toLowerCase()))
     return true;
-  if (SECURITY_BLACKLIST.psetPatterns.some((rx) => rx.test(psetName))) return true;
+  if (!OPEN_COMMON.test(psetName) && SECURITY_BLACKLIST.psetPatterns.some((rx) => rx.test(psetName))) return true;
   return false;
 }
 
@@ -171,13 +194,21 @@ export class QcpAuditTable {
       globalSearch: "",
       filterIssuesOnly: false,
       focusGuids: null,
+      evidenceIds: null,   // Set of express ids from the findings filter, or null
+      evidenceLabel: "",
       _uniquenessMaps: {},
     };
+    this.evidence = null;          // qcp-evidence index of the audited model
+    this._evidenceCols = new Set(); // columns added for checked-but-missing properties
+    this._addedCols = createAddedColumns(); // P21: new property columns per class (Add property)
 
     this.history = [];
     this.historyIndex = -1;
     this.modifications = new Map(); // propId -> rewritten statement
     this.toDelete = new Set();
+    // P21 N2: values typed where the element has no such property yet.
+    // "elementId|pset:::prop" -> { elementId, globalId, colKey, value }
+    this.additions = new Map();
 
     this.sel = { start: null, end: null, active: null };
   }
@@ -185,10 +216,14 @@ export class QcpAuditTable {
   // ---------------- configuration ----------------
   setModel(model) {
     this.model = model;
+    this._propIndex = null;     // element -> property ids (built on first edit)
+    this._guidClassIndex = null; // GlobalId -> classes (built on first import)
+    this._addedCols.clear(); // added columns belong to one model
     this._resetEdits();
   }
 
   setRules(ruleSet, { rulesActive = true, qcheckActive = true } = {}) {
+    if (ruleSet !== this.ruleSet) this.idsEvaluation = null;
     this.ruleSet = ruleSet || null;
     this.validationRules = ruleSet ? ruleSet.validationRules : null;
     this.qcheckRules = ruleSet ? ruleSet.qcheckRules || [] : [];
@@ -203,6 +238,142 @@ export class QcpAuditTable {
     if (!this.editable) { this._activeCell = null; this._hideFillHandle(); }
     if (this.state.className) this._draw();
     this._emitHistory();
+  }
+
+  setIdsEvaluation(result) {
+    this.idsEvaluation = result;
+    if (this.state.className) this._draw();
+  }
+
+  setCompanionEvaluation(result) {
+    this.companionEvaluation = result;
+    if (this.state.className) this._draw();
+  }
+
+  // Shared evidence index (qcp-evidence). Its targets add the property
+  // columns a rule checks but this class does not carry, so the failure has
+  // a cell to show on. Those columns are read-only: there is no property yet.
+  setEvidence(evidence) {
+    this.evidence = evidence || null;
+    if (this.state.className && !this._federated && this._addEvidenceColumns()) this._draw();
+  }
+
+  _addEvidenceColumns() {
+    const targets = this.evidence?.targetsByClass?.get(String(this.state.className || "").toUpperCase());
+    let added = false;
+    for (const target of targets || []) {
+      if (!target.includes(":::") || this.state.columns.some((c) => c.toUpperCase() === target.toUpperCase())) continue;
+      this.state.columns.push(target);
+      this._evidenceCols.add(target);
+      added = true;
+    }
+    return added;
+  }
+
+  // ---------------- new property columns (P21) ----------------
+  // Columns the user added for this class; a "not in model" rule column
+  // with the same key becomes an added one.
+  // -> the keys appended to state.columns (empty when none)
+  _addAddedColumns() {
+    const added = [];
+    for (const key of this._addedCols.list(this.state.className)) {
+      this._evidenceCols.delete(key);
+      if (!this.state.columns.includes(key)) { this.state.columns.push(key); added.push(key); }
+    }
+    return added;
+  }
+
+  // Appends columns to the drawn grid one by one. A full setColumns while
+  // scrolled right throws inside Tabulator (B14). -> Promise, or null when
+  // the grid cannot take them (then the caller redraws).
+  _appendColumns(keys) {
+    if (!keys.length || !this.grid?.addColumn || this._gridReady === false) return null;
+    const defs = this._buildColumns().filter((d) => keys.includes(d.field));
+    if (defs.length !== keys.length) return null;
+    return defs.reduce((p, d) => p.then(() => this.grid.addColumn(d)), Promise.resolve());
+  }
+
+  // -> { key } on success, { problem } otherwise (qcp-addcols reasons + "no-class").
+  addColumn(pset, name) {
+    if (!this.state.className || !this.model) return { problem: "no-class" };
+    const problem = newColumnProblem({ pset, name, columns: this.state.columns,
+      evidenceCols: this._evidenceCols, federated: this._federated });
+    if (problem) return { problem };
+    const key = columnKey(pset, name);
+    // a "not in model" column of the rules with the same key, any case
+    const same = this.state.columns.find((c) => c.toUpperCase() === key.toUpperCase());
+    const useKey = same || key;
+    this._addedCols.add(this.state.className, useKey);
+    const appended = this._appendColumns(this._addAddedColumns());
+    const scroll = () => { try { this.grid?.scrollToColumn?.(useKey, "middle", false); } catch { /* not drawn yet */ } };
+    if (appended) appended.then(scroll).catch(() => this._draw());
+    else { this._draw(); scroll(); }
+    return { key: useKey };
+  }
+
+  // A new column holds only additions (addColumn refuses existing columns):
+  // removing it drops them and their undo steps, after a question.
+  removeAddedColumn(key, { confirm = (n) => globalThis.confirm?.(tt("qcpColumnRemoveValues", "Remove this column and its {n} new values?", { n })) ?? true } = {}) {
+    if (!this._addedCols.has(this.state.className, key)) return false;
+    const n = [...this.additions.values()].filter((a) => a.colKey === key).length;
+    if (n && !confirm(n)) return false;
+    if (n) this._purgeColumnEdits(key);
+    this._addedCols.remove(this.state.className, key);
+    this.state.columns = this.state.columns.filter((c) => c !== key);
+    const hadFilter = key in this.state.filters;
+    delete this.state.filters[key];
+    // Tabulator's horizontal virtual renderer throws when a full setColumns
+    // shrinks the columns while scrolled right; delete the one column instead.
+    if (this.grid?.deleteColumn) {
+      this.grid.deleteColumn(key).then(() => { if (hadFilter) this._draw(); }).catch(() => this._draw());
+    } else this._draw();
+    return true;
+  }
+
+  _purgeColumnEdits(key) {
+    for (const [k, add] of this.additions) if (add.colKey === key) this.additions.delete(k);
+    for (const row of this.state.data) delete row[key];
+    const kept = [];
+    let index = this.historyIndex;
+    this.history.forEach((batch, i) => {
+      const rest = batch.filter((ch) => ch.colKey !== key);
+      if (rest.length) kept.push(rest);
+      else if (i <= this.historyIndex) index--;
+    });
+    this.history = kept;
+    this.historyIndex = index;
+    this._emitHistory();
+    this.onDirty();
+  }
+
+  addedColumns() {
+    return this._federated ? [] : this._addedCols.list(this.state.className);
+  }
+
+  // Show only rows of these objects: model-qualified keys from
+  // qcp-evidence matchingKeys (null shows every row again).
+  setEvidenceFilter(keys, label = "") {
+    this.state.evidenceIds = keys ? new Set(keys) : null;
+    this.state.evidenceLabel = keys ? label : "";
+    this._draw();
+  }
+
+  // Federated rows read the merged evidence index by model + express id.
+  // IDS findings mark the cell red; QCheck findings keep their severity.
+  // Rows of a model the index does not cover (run pending, file missing)
+  // are marked as not evaluated: an unchecked row must never look clean.
+  _federatedCellValidation(row, colKey) {
+    const hasRules = !!(this.ruleSet?.specifications?.length || this.ruleSet?.companion || this.qcheckRules?.length || Object.keys(this.validationRules || {}).length);
+    if (colKey === "_globalId" && hasRules && !(this.evidence?.coveredModels || []).includes(row._modelId))
+      return { cls: "qcp-cell-invalid", title: tt("qcpFedNotEvaluated", "Not evaluated for this model: the federated check is pending or not supported for it.") };
+    const hits = findingsFor(this.evidence, row._modelId, row._elementId).filter((f) =>
+      (f.source === "ids" ? this.rulesActive : this.qcheckActive) &&
+      (colKey === "_globalId" || (typeof f.target === "string" && f.target.toUpperCase() === colKey.toUpperCase())));
+    if (!hits.length) return { cls: isColumnLocked(colKey) && colKey.includes(":::") ? "qcp-cell-locked" : "", title: "" };
+    const title = hits.map((f) => `${f.ruleLabel}: ${f.message || f.status}`).join("; ");
+    if (hits.some((f) => f.source === "ids")) return { cls: "qcp-cell-invalid", title };
+    const level = Math.max(...hits.map((f) => (f.status === "fail" ? { error: 3, warning: 2, info: 1 }[f.severity] || 3 : 3)));
+    return { cls: level === 3 ? "qcp-cell-qc-error" : level === 2 ? "qcp-cell-qc-warn" : "qcp-cell-qc-info", title };
   }
 
   // ---------------- data gathering ----------------
@@ -246,7 +417,7 @@ export class QcpAuditTable {
     let index = 1;
     for (const part of parts) {
       for (const row of part.rows) {
-        this.state.data.push({ ...row, _model: part.label, _hash: index++ });
+        this.state.data.push({ ...row, _model: part.label, _modelId: part.id ?? part.label, _hash: index++ });
       }
     }
     this._draw();
@@ -261,6 +432,19 @@ export class QcpAuditTable {
     const { entities, allRels } = model;
     const elementMap = {};
     const propKeys = new Set();
+    entities.forEach((entity, id) => {
+      if (entity.type !== className) return;
+      const args = parseArgs(entity.argsString);
+      elementMap[id] = { _elementId: id, _globalId: decodeIfcString((args[0] || "$" ).replace(/^'|'$/g, "")), _elementName: decodeIfcString((args[2] || "$" ).replace(/^'|'$/g, "")) };
+    });
+    // Required-but-absent properties still need visible validation cells.
+    // Elementplan rows also name a class for its subtypes (validationSubtypes);
+    // IDS-derived columns stay exact. Legacy QCheck rows reach subtypes too.
+    const required = rulesForClass(this.validationRules, className, !!this.ruleSet?.validationSubtypes) || {};
+    Object.entries(required).forEach(([pset, props]) => Object.keys(props).forEach(prop => propKeys.add(pset + ":::" + prop)));
+    (this.qcheckRules || []).filter(r => appliesToClass(r, className)).forEach(r => {
+      if (r.target_pset && r.target_property) propKeys.add(r.target_pset + ":::" + r.target_property);
+    });
 
     allRels.forEach((relId) => {
       const rel = entities.get(relId);
@@ -361,6 +545,10 @@ export class QcpAuditTable {
       });
     }
 
+    const actualKeys = Object.values(elementMap).flatMap(row => Object.keys(row).filter(key => key.includes(":::")));
+    for (const key of propKeys) {
+      if (!actualKeys.includes(key) && actualKeys.some(actual => actual.toUpperCase() === key.toUpperCase())) propKeys.delete(key);
+    }
     return { rows: Object.values(elementMap), propKeys };
   }
 
@@ -383,6 +571,9 @@ export class QcpAuditTable {
       return a.localeCompare(b);
     });
     this.state.columns.push(...sortedProps);
+    this._evidenceCols = new Set();
+    this._addEvidenceColumns();
+    this._addAddedColumns();
 
     let index = 1;
     rows.forEach((el) => {
@@ -393,39 +584,61 @@ export class QcpAuditTable {
 
   // ---------------- validation ----------------
   _buildUniquenessMaps() {
-    const maps = {};
-    if (!this.qcheckActive || !this.state.className) {
-      this.state._uniquenessMaps = maps;
-      return;
-    }
-    const cls = this.state.className.toUpperCase();
-    this.qcheckRules
-      .filter((r) => r.check_type && r.check_type.toLowerCase() === "uniqueness")
-      .filter((r) => (r.entity || "").toUpperCase() === cls)
-      .forEach((rule) => {
-        const pUp = (rule.target_pset || "").toUpperCase();
-        const prUp = (rule.target_property || "").toUpperCase();
-        this.state.columns.forEach((colKey) => {
-          if (!colKey.includes(":::")) return;
-          const [p, pr] = colKey.split(":::");
-          if ((pUp ? p.toUpperCase() === pUp : true) && pr.toUpperCase() === prUp) {
-            this.state.data.forEach((row) => {
-              const v = String(row[colKey] || "").trim();
-              if (v && v !== "-") {
-                if (!maps[colKey]) maps[colKey] = {};
-                maps[colKey][v] = (maps[colKey][v] || 0) + 1;
-              }
-            });
-          }
-        });
-      });
-    this.state._uniquenessMaps = maps;
+    if (!this.model || this.state.data.some(r => r._model)) { this._qcContext = null; this._idsResults = []; return; }
+    const elData = collectElementData(this.model);
+    this.state.data.forEach(row => {
+      const entry = elData[row._elementId];
+      if (entry) Object.entries(row).filter(([key]) => key.includes(":::")).forEach(([key, value]) => { overlayProperty(entry,key,value); });
+    });
+    this._idsResults = this.rulesActive ? this.idsEvaluation?.specifications || (this.ruleSet?.specifications ? pendingSpecifications(this.ruleSet.specifications, elData) : []) : [];
+    const relIndex = buildRelIndex(this.model.entities);
+    this._qcContext = { entities: this.model.entities, elData, relIndex, guidCounts: buildGuidCounts(this.model.entities, relIndex), uniquenessMaps: buildUniquenessMaps(elData, this.qcheckRules) };
   }
 
   // Returns { cls:'' (css class), title:'' }. cls is one of the
   // VALIDATION_STYLES keys, or '' for a valid cell.
   _computeCellValidation(row, colKey) {
-    if (!colKey.includes(":::")) return { cls: "", title: "" };
+    if (this._federated) return this._federatedCellValidation(row, colKey);
+    // Specification results retain every coincident requirement and original ID.
+    const idsMessages = [];
+    for (const spec of this.rulesActive ? this._idsResults || [] : []) {
+      const entity = spec.entities.find(e => e.express_id === row._elementId);
+      const label = spec.id || spec.key;
+      if (colKey === "_globalId" && (["unsupported", "invalid", "error"].includes(spec.status) || entity && spec.presence === "prohibited")) idsMessages.push(`${label}: ${spec.status}. ${spec.issues.join("; ")}`);
+      if (entity) for (const check of entity.requirements) {
+        if (check.target.toUpperCase() === colKey.toUpperCase() && check.status !== "pass") idsMessages.push(`${label}: ${check.message}`);
+      }
+    }
+    // Preserve coincident standard and companion evidence. Metadata exposes
+    // failures even when the check has no property column. A companion
+    // failure keeps its rule severity (error / warning / info). Rules that
+    // could not be evaluated, and objects that could not be checked, count
+    // as errors: they are never shown as a milder finding.
+    const companionMessages = [];
+    let companionLevel = 0;
+    if (this.qcheckActive && this.ruleSet?.companion) {
+      for (const rule of this.companionEvaluation?.rules || []) {
+        if (!rule.coverage_complete && colKey === "_globalId") idsMessages.push(`${rule.name}: ${rule.status}. ${rule.message}`);
+        for (const entity of rule.entities || []) if (entity.express_id === row._elementId && !["pass","not_applicable"].includes(entity.status)) {
+          const target = entity.target;
+          if (colKey !== "_globalId" && !(typeof target === "string" && colKey.toUpperCase() === target.toUpperCase())) continue;
+          companionMessages.push(`${rule.name}: ${entity.status}. ${entity.message}`);
+          const level = entity.status === "fail" ? ({ error: 3, warning: 2, info: 1 }[rule.severity] || 3) : 3;
+          companionLevel = Math.max(companionLevel, level);
+        }
+      }
+    }
+    if (idsMessages.length) return {cls: "qcp-cell-invalid", title: [...idsMessages, ...companionMessages].join("; ")};
+    if (companionMessages.length) {
+      const cls = companionLevel === 3 ? "qcp-cell-qc-error" : companionLevel === 2 ? "qcp-cell-qc-warn" : "qcp-cell-qc-info";
+      return {cls, title: companionMessages.join("; ")};
+    }
+    if (!colKey.includes(":::")) {
+      // Object-level checks and target errors also belong on metadata. Without
+      // this path, relationship failures could appear only in the dashboard.
+      const issues = this.qcheckActive ? this.qcheckRules.filter(r=>appliesToClass(r,this.state.className)).map(r=>ruleDiagnostic(r) || (this._qcContext ? evaluateQcRule(r,row._elementId,this._qcContext) : null)).filter(v => v && (v.failed || ["invalid","unsupported","error"].includes(v.status))) : [];
+      return issues.length && colKey === "_globalId" ? { cls: "qcp-cell-qc-error", title: issues.map(v => `${v.status}: ${v.label}`).join("; ") } : { cls: "", title: "" };
+    }
     if (isColumnLocked(colKey))
       return { cls: "qcp-cell-locked", title: tt("qcpProtected", "Protected value (read-only)") };
 
@@ -438,8 +651,8 @@ export class QcpAuditTable {
 
     // ----- IDS -----
     const classRules =
-      this.rulesActive && this.validationRules && this.state.className
-        ? this.validationRules[this.state.className.toUpperCase()]
+      this.rulesActive && !this.ruleSet?.specifications?.length && this.validationRules && this.state.className
+        ? rulesForClass(this.validationRules, this.state.className, !!this.ruleSet?.validationSubtypes)
         : null;
     if (classRules) {
       const rule = (classRules[pset.toUpperCase()] || {})[prop.toUpperCase()] || null;
@@ -462,67 +675,16 @@ export class QcpAuditTable {
       const psetUp = pset.toUpperCase();
       const propUp = prop.toUpperCase();
       const applicable = this.qcheckRules.filter((r) => {
-        if ((r.entity || "").toUpperCase() !== clsUp) return false;
+        if (!appliesToClass(r,clsUp)) return false;
         const mp = r.target_property && r.target_property.toUpperCase() === propUp;
         const ms = r.target_pset ? r.target_pset.toUpperCase() === psetUp : true;
         return mp && ms;
       });
 
       for (const r of applicable) {
-        const valStr = String(val || "").trim();
-        const isEmpty = !valStr || valStr === "-";
-        let failed = false;
-        let msg = "";
-        const t = String(r.check_type || "").trim().toLowerCase();
-
-        if (t === "required" || t === "existence" || t === "mandatory") {
-          if (isEmpty) {
-            failed = true;
-            msg = r.description || tt("qcpValueRequired", "Value is required.");
-          }
-        } else if (t === "uniqueness") {
-          const umap = this.state._uniquenessMaps[colKey];
-          if (!isEmpty && umap && umap[valStr] > 1) {
-            failed = true;
-            msg = r.description || tt("qcpDuplicate", "Duplicate value found.");
-          }
-        } else if (t === "regex") {
-          try {
-            if (!new RegExp(r.formula_or_pattern).test(valStr)) {
-              failed = true;
-              msg = r.description || tt("qcpNoMatch", "Does not match pattern.");
-            }
-          } catch (e) {
-            /* pass */
-          }
-        } else if (t === "allowedvalues") {
-          const list = Array.isArray(r.allowed_values) ? r.allowed_values : [];
-          if (!isEmpty && !list.some((v) => String(v).toLowerCase() === valStr.toLowerCase())) {
-            failed = true;
-            msg = r.description || tt("qcpMustBeOneOf", "Must be one of: {list}", { list: list.join(", ") });
-          }
-        } else if (t === "range") {
-          const n = parseFloat(valStr);
-          if (!isEmpty && (isNaN(n) || (r.min != null && n < r.min) || (r.max != null && n > r.max))) {
-            failed = true;
-            msg = r.description || tt("qcpBetween", "Must be between {min} and {max}.", { min: r.min, max: r.max });
-          }
-        } else if (t === "forbiddenvalues") {
-          if (!isEmpty) {
-            const list = Array.isArray(r.forbidden_values) ? r.forbidden_values : [];
-            const cs = !!r.case_sensitive;
-            const mode = r.match_mode || "exact";
-            const sub = cs ? valStr : valStr.toLowerCase();
-            for (const f of list) {
-              const c2 = cs ? String(f) : String(f).toLowerCase();
-              if (mode === "contains" ? sub.includes(c2) : sub === c2) {
-                failed = true;
-                msg = r.description || tt("qcpForbidden", "Value is forbidden.");
-                break;
-              }
-            }
-          }
-        }
+        const verdict = this._qcContext ? evaluateQcRule(r, row._elementId, this._qcContext) : diagnostic("unsupported", "Federated cell validation is not supported.", r);
+        const failed = verdict.failed || ["invalid", "unsupported", "error"].includes(verdict.status);
+        const msg = verdict.label || r.description || tt("qcpInvalid", "Invalid value.");
 
         if (failed) {
           const sev = r.severity || "Error";
@@ -557,6 +719,15 @@ export class QcpAuditTable {
       lbl.className = "qcp-hf-label";
       lbl.innerHTML = (params && params.label) || "";
       wrap.appendChild(lbl);
+      if (params && params.removable) {
+        const x = document.createElement("span");
+        x.className = "qcp-hf-icon qcp-hf-remove";
+        x.innerHTML = "&times;";
+        x.title = tt("qcpColumnRemove", "Remove this new column");
+        x.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        x.addEventListener("click", (ev) => { ev.stopPropagation(); this.removeAddedColumn(field); });
+        wrap.appendChild(x);
+      }
       const icon = document.createElement("span");
       icon.className = "qcp-hf-icon" + (this.state.filters[field] ? " qcp-hf-active" : "");
       icon.innerHTML = FUNNEL_SVG;
@@ -646,7 +817,11 @@ export class QcpAuditTable {
     this.state.columns.slice(hasModelCol ? 4 : 3).forEach((colKey) => {
       const [pset, prop] = colKey.split(":::");
       const alt = psetAlt[pset] || "a";
-      const locked = isColumnLocked(colKey);
+      const missing = this._evidenceCols.has(colKey);
+      const added = !this._federated && this._addedCols.has(this.state.className, colKey);
+      const locked = isColumnLocked(colKey) || missing;
+      const note = missing ? ` · ${escapeHtml(tt("qcpColumnMissing", "not in model"))}`
+        : added ? ` · <span class="qcp-col-new">${escapeHtml(tt("qcpColumnNew", "new"))}</span>` : "";
       cols.push({
         title: `${escapeHtml(prop)} (${escapeHtml(pset)})`,
         field: colKey,
@@ -654,9 +829,13 @@ export class QcpAuditTable {
         cssClass: `pset-alt-${alt}`,
         titleFormatter: hf,
         titleFormatterParams: {
-          label: `${escapeHtml(prop)}<br><span style="font-size:10px;color:var(--viewer-data-muted, #94a3b8);">${escapeHtml(pset)}</span>`,
+          label: `${escapeHtml(prop)}<br><span style="font-size:10px;color:var(--viewer-data-muted, #94a3b8);">${escapeHtml(pset)}${note}</span>`,
+          removable: added,
         },
         formatter: (cell) => {
+          // a value that creates the property on save (P21 N2)
+          const el = cell.getElement?.();
+          if (el) el.classList.toggle("qcp-cell-added", this.additions.has(`${cell.getData()._elementId}|${colKey}`));
           const v = cell.getValue();
           if (v === undefined || v === null || v === "")
             return '<span style="color:var(--viewer-data-muted, #cbd5e1);">-</span>';
@@ -774,7 +953,7 @@ export class QcpAuditTable {
     const active = this.rulesActive || this.qcheckActive;
     row.getCells().forEach((cell) => {
       const field = cell.getColumn().getField();
-      if (!field || !field.includes(":::")) return;
+      if (!field || (!field.includes(":::") && field !== "_globalId")) return;
       const el = cell.getElement();
       if (!el) return;
       // always clear previous validation paint (so toggling never leaves residue)
@@ -798,10 +977,15 @@ export class QcpAuditTable {
   }
 
   _draw() {
+    // Worker completions can request another render before Tabulator has built
+    // its first columns. Coalesce that render until the documented ready event.
+    if (this.grid && this._gridReady === false) { this._pendingDraw = true; return; }
     // 1. filter + search
     this.state.filteredData = this.state.data.filter((row) => {
       // focus filter (3D selection -> show only these elements)
       if (this.state.focusGuids && !this.state.focusGuids.has(row._globalId)) return false;
+      // findings filter (rule, source, severity)
+      if (this.state.evidenceIds && !this.state.evidenceIds.has(evidenceKey(row._modelId ?? this.evidence?.modelId, row._elementId))) return false;
       for (const colKey in this.state.filters) {
         const cellVal = row[colKey] !== undefined && row[colKey] !== "" ? row[colKey] : "(Empty)";
         if (!this.state.filters[colKey].has(cellVal)) return false;
@@ -838,7 +1022,7 @@ export class QcpAuditTable {
     // 4. issues-only filter
     if (this.state.filterIssuesOnly) {
       this.state.filteredData = this.state.filteredData.filter((row) => {
-        for (let i = 3; i < this.state.columns.length; i++) {
+        for (let i = 1; i < this.state.columns.length; i++) {
           const { cls } = this._computeCellValidation(row, this.state.columns[i]);
           if (cls && cls !== "qcp-cell-locked") return true;
         }
@@ -851,11 +1035,19 @@ export class QcpAuditTable {
     this.mountEl.style.height = gridH + "px";
 
     if (this.grid) {
+      // B14: scroll back to the left before swapping columns. Tabulator's
+      // horizontal renderer caches the visible rows, which still hold cells
+      // of the old columns until setData runs; a scroll event in between
+      // (scrolled right) throws "reading 'getElement'". The table ends at
+      // the left after a redraw anyway, so no position is lost.
+      const holder = this.mountEl.querySelector(".tabulator-tableholder");
+      if (holder && holder.scrollLeft > 0) holder.scrollLeft = 0;
       this.grid.setColumns(this._buildColumns());
       this.grid.setData(this.state.filteredData).then(() => {
         this.grid.getRows().forEach((r) => this._applyRowValidationStyles(r));
       });
     } else {
+      this._gridReady = false;
       this.grid = new this.Tabulator(this.mountEl, {
         index: "_hash",
         // Property/pset names can contain dots (e.g. "Tuerblatt_Material.BS").
@@ -876,6 +1068,10 @@ export class QcpAuditTable {
         selectable: false,
         columnDefaults: { tooltip: false, headerTooltip: false },
         rowFormatter: (row) => this._applyRowValidationStyles(row),
+      });
+      this.grid.on("tableBuilt", () => {
+        this._gridReady = true;
+        if (this._pendingDraw) { this._pendingDraw = false; this._draw(); }
       });
       this.grid.on("cellClick", (e, cell) => this._onCellClick(e, cell));
       try { this.mountEl.style.position = "relative"; } catch (e) { }
@@ -1268,13 +1464,93 @@ export class QcpAuditTable {
     if (!colKey.includes(":::")) return;
     const [psetName, propName] = colKey.split(":::");
     const propId = this._findPropertyEntityId(row._elementId, psetName, propName);
-    if (propId == null) return;
+    if (propId == null) {
+      // P21 N2: no such property on this element: keep the value as an addition
+      if (this._setAddition(row, colKey, newVal)) this.onDirty();
+      return;
+    }
     if (this._updatePropertyEntity(propId, newVal)) this.onDirty();
   }
 
+  // An empty value drops the addition (undo back to "no property").
+  _setAddition(row, colKey, value) {
+    if (this._federated || isColumnLocked(colKey) || this._evidenceCols.has(colKey)) return false;
+    const key = `${row._elementId}|${colKey}`;
+    const v = value == null ? "" : String(value);
+    if (v.trim() === "") return this.additions.delete(key);
+    this.additions.set(key, { elementId: Number(row._elementId), globalId: row._globalId || "", colKey, value: v });
+    return true;
+  }
+
+  // ---------------- Excel import (P21 N3) ----------------
+  // Workbook -> plan for the shown class; nothing changes yet.
+  planImport(workbook, XLSX) {
+    if (!this.state.className || !this.model || this._federated) return null;
+    const sheet = readPropertySheet(workbook, XLSX, OPEN_RULES);
+    return planImportCore({
+      sheet, className: this.state.className, rows: this.state.data, columns: this.state.columns,
+      evidenceCols: this._evidenceCols, lockReason: explorerRules(isColumnLocked).lockReason,
+      classOfGuid: (g) => this._guidClasses().get(g) || [],
+      classOfId: (id) => this.model.entities.get(id)?.type || null,
+    });
+  }
+
+  _guidClasses() {
+    if (this._guidClassIndex) return this._guidClassIndex;
+    const index = new Map();
+    for (const [cls, ids] of Object.entries(this.model.classInstances || {})) {
+      for (const id of ids) {
+        const ent = this.model.entities.get(id);
+        const g = ent ? String(parseArgs(ent.argsString)[0] || "").replace(/^'|'$/g, "") : "";
+        if (!g) continue;
+        const l = index.get(g) || [];
+        if (!l.includes(cls)) l.push(cls);
+        index.set(g, l);
+      }
+    }
+    return (this._guidClassIndex = index);
+  }
+
+  // Applies a plan as ONE undo step; new columns join the added columns.
+  applyImport(plan) {
+    if (!plan || !plan.changes.length || this._federated) return 0;
+    for (const key of plan.newColumns) this._addedCols.add(this.state.className, key);
+    const newCols = this._addAddedColumns();
+    const rowMap = new Map(this.state.data.map((r) => [r._hash, r]));
+    const applied = [];
+    for (const c of plan.changes) {
+      const row = rowMap.get(c.hash);
+      if (!row) continue;
+      row[c.colKey] = c.newVal;
+      this._commitEdit(row, c.colKey, c.newVal);
+      applied.push(c);
+    }
+    this._pushHistory(applied);
+    const appended = this._appendColumns(newCols);
+    if (appended) appended.then(() => this._applyCellUpdates(applied)).catch(() => this._draw());
+    else if (newCols.length) this._draw();
+    else this._applyCellUpdates(applied);
+    return applied.length;
+  }
+
+  getAdditions() {
+    return [...this.additions.values()].map((a) => {
+      const [pset, name] = a.colKey.split(":::");
+      return { elementId: a.elementId, globalId: a.globalId, pset, name, value: a.value };
+    });
+  }
+
+  // One pass over the property relations per model, then a map lookup per
+  // cell (fill and Excel import touch thousands of cells). Same rules as the
+  // scan it replaces: element -> "pset\u0000prop" -> property id, last wins.
   _findPropertyEntityId(elementId, psetName, propName) {
+    if (!this._propIndex) this._propIndex = this._buildPropIndex();
+    return this._propIndex.get(parseInt(elementId))?.get(psetName + "\u0000" + propName) ?? null;
+  }
+
+  _buildPropIndex() {
     const { entities, allRels } = this.model;
-    let foundId = null;
+    const index = new Map();
     allRels.forEach((relId) => {
       const rel = entities.get(relId);
       const args = parseArgs(rel.argsString);
@@ -1284,8 +1560,6 @@ export class QcpAuditTable {
         .split(",")
         .map((s) => parseInt(s.replace(/[^0-9]/g, "")))
         .filter((n) => !isNaN(n));
-      if (!relatedIds.includes(parseInt(elementId))) return;
-
       const rootRef = entities.get(parseInt(args[5].replace(/[^0-9]/g, "")));
       const psetsToCheck = [];
       if (rootRef) {
@@ -1307,7 +1581,6 @@ export class QcpAuditTable {
       psetsToCheck.forEach((psetEnt) => {
         const pArgs = parseArgs(psetEnt.argsString);
         const pName = pArgs[2] ? pArgs[2].replace(/^'|'$/g, "") : "";
-        if (pName !== psetName) return;
         const propIdsStr =
           psetEnt.type === "IFCPROPERTYSET" && pArgs.length >= 5
             ? pArgs[4]
@@ -1324,11 +1597,17 @@ export class QcpAuditTable {
             const propEnt = entities.get(pId);
             if (!propEnt) return;
             const innerArgs = parseArgs(propEnt.argsString);
-            if (innerArgs[0] && innerArgs[0].replace(/^'|'$/g, "") === propName) foundId = pId;
+            const name = innerArgs[0] ? innerArgs[0].replace(/^'|'$/g, "") : "";
+            if (!name) return;
+            for (const id of relatedIds) {
+              let m = index.get(id);
+              if (!m) index.set(id, (m = new Map()));
+              m.set(pName + "\u0000" + name, pId);
+            }
           });
       });
     });
-    return foundId;
+    return index;
   }
 
   _updatePropertyEntity(propId, newVal) {
@@ -1351,7 +1630,9 @@ export class QcpAuditTable {
         hasQuotes = oldInner.startsWith("'") && oldInner.endsWith("'");
       }
       const cleanOld = decodeIfcString(hasQuotes ? oldInner.slice(1, -1) : oldInner);
-      if (cleanOld === String(newVal)) return false;
+      // Undo back to the original value must remove the pending STEP rewrite.
+      // Otherwise the visible cell and exported/validated IFC disagree.
+      if (cleanOld === String(newVal)) return this.modifications.delete(propId);
       const newInner = hasQuotes ? `'${encoded}'` : encoded;
       args[idx] = type ? `${type}(${newInner})` : newInner;
       this.modifications.set(propId, `#${propEnt.id}= ${propEnt.type}(${args.join(",")});`);
@@ -1362,7 +1643,7 @@ export class QcpAuditTable {
     // IfcValue wrapper type so it round-trips as valid IFC.
     const writeEmpty = (idx) => {
       const v = String(newVal).trim();
-      if (v === "") return false; // empty -> still nothing to write
+      if (v === "") return this.modifications.delete(propId); // undo to original $
       let typed;
       if (/^-?\d+$/.test(v)) typed = `IFCINTEGER(${v})`;
       else if (/^-?\d*\.\d+([eE][+-]?\d+)?$/.test(v)) typed = `IFCREAL(${v})`;
@@ -1457,6 +1738,8 @@ export class QcpAuditTable {
   clearFilters() {
     this.state.filters = {};
     this.state.focusGuids = null;
+    this.state.evidenceIds = null;
+    this.state.evidenceLabel = "";
     this.state.globalSearch = "";
     this._selRows = new Set();
     // reset any active funnel indicators immediately
@@ -1503,7 +1786,7 @@ export class QcpAuditTable {
 
   // ---------------- export ----------------
   isDirty() {
-    return this.modifications.size > 0 || this.toDelete.size > 0;
+    return this.modifications.size > 0 || this.toDelete.size > 0 || this.additions.size > 0;
   }
 
   getModifiedIfc() {
@@ -1587,6 +1870,7 @@ export class QcpAuditTable {
     }
 
     if (!dataLines.length) return null;
+    dataLines = this._writeAdditions(dataLines);
 
     return [
       ...headerLines,
@@ -1596,6 +1880,53 @@ export class QcpAuditTable {
       "ENDSEC;",
       "END-ISO-10303-21;",
     ].join("\n") + "\n";
+  }
+
+  // P21 N4: additions -> new properties through the prp writer (append to
+  // the element's set, a new set, or a copy of a set shared with elements
+  // that get no value, D73). Runs over the replayed lines, so rewritten
+  // values and additions land in one file. -> the new data lines.
+  _writeAdditions(dataLines) {
+    this.lastAdditionReport = { written: 0, refused: [] };
+    if (!this.additions.size) return dataLines;
+    let maxId = 0;
+    for (const l of dataLines) { const m = /^#(\d+)\s*=/.exec(l); if (m && +m[1] > maxId) maxId = +m[1]; }
+    const index = indexModel(dataLines, maxId);
+    const changes = this.getAdditions().map((a) => {
+      const type = this._columnType(`${a.pset}:::${a.name}`);
+      const bool = /^\.(T|F)\.$/i.exec(a.value.trim());
+      const value = bool ? (bool[1].toUpperCase() === "T" ? "true" : "false") : a.value;
+      return { guid: a.globalId, expressId: a.elementId, pset: a.pset, name: a.name, value, ...(type ? { type } : {}) };
+    });
+    const plan = planChanges(index, changes, PRP_RULES);
+    const refused = [];
+    const add = (list, reason) => list.forEach((x) => { const c = x.change || x; refused.push({ elementId: c.expressId, pset: c.pset, name: c.name, reason: x.reason || reason }); });
+    add(plan.notFound, "not-found"); add(plan.locked, "locked"); add(plan.invalid, "invalid"); add(plan.ambiguous, "ambiguous");
+    for (const g of plan.duplicateGuid) refused.push({ elementId: null, pset: "", name: g, reason: "duplicate" });
+    const written = writeChanges(index, plan);
+    this.lastAdditionReport = { written: written.stats.written, refused };
+    const out = [];
+    for (const l of dataLines) {
+      const m = /^#(\d+)\s*=/.exec(l);
+      out.push((m && written.modificationsMap.get(m[1])) || l);
+    }
+    return out.concat(written.generatedLines);
+  }
+
+  // Value type of a column where other elements already have the property
+  // (FireRating stays a label when "60" is typed); null: inferred from the value.
+  _columnType(colKey) {
+    if (!this._propIndex) this._propIndex = this._buildPropIndex();
+    const key = colKey.replace(":::", "\u0000");
+    for (const m of this._propIndex.values()) {
+      const id = m.get(key);
+      if (id == null) continue;
+      const ent = this.model.entities.get(id);
+      const t = ent && /^\s*([A-Z0-9_]+)\s*\(/i.exec(parseArgs(ent.argsString)[2] || "");
+      const type = t ? t[1].toUpperCase() : null;
+      return PRP_TYPES.includes(type) ? type : null;
+    }
+    return null;
   }
 
   // Rows as plain objects with friendly keys (pset/prop split kept as-is).
@@ -1627,6 +1958,7 @@ export class QcpAuditTable {
   _resetEdits() {
     this.modifications = new Map();
     this.toDelete = new Set();
+    this.additions = new Map();
     this.history = [];
     this.historyIndex = -1;
     this._emitHistory();

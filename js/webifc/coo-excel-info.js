@@ -10,9 +10,9 @@
 //             losslessly (rawData preserved, Status honoured).
 // ============================================================
 
-import { CONTACT_HEADERS, PROJECT_INFO_LABELS } from "./coo-project.js";
+import { CONTACT_HEADERS, PROJECT_INFO_LABELS, exportDateStamp } from "./coo-project.js";
 
-export const COO_BUILD = 4;
+export const COO_BUILD = 5; // v5: "Export date:" in local time (was UTC)
 
 function fmtSize(bytes) {
   const n = Number(bytes);
@@ -45,7 +45,7 @@ export function projectInfoRows() {
   const meId = proj?.getMeId?.() || "";
   const me = meId ? (proj?.listContacts?.() || []).find((c) => c.id === meId) : null;
   rows.push(["Exported by:", me ? me.name + (me.mail ? " <" + me.mail + ">" : "") : "-"]);
-  rows.push(["Export date:", new Date().toISOString().replace("T", " ").slice(0, 16)]);
+  rows.push(["Export date:", exportDateStamp()]);
   rows.push(["", ""]);
   for (const r of proj?.expectedModelRows?.() || []) rows.push(r);
   rows.push(["Models in project", ""]);

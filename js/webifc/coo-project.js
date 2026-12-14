@@ -10,6 +10,7 @@
 //
 // Storage: localStorage["coo_projects"] =
 //   { [name]: { name, createdAt, lastOpened, offset:[x,y,z]|null,
+//               offsetAxes:"ifc" (v11: offset in IFC axes; untagged = ignored),
 //               models: [fileName...], info:{guid,number,title,client,
 //               address,type,meId}, contacts:[...], trash:[...],
 //               expectedModels:[{fileName,tag}] } }
@@ -26,7 +27,7 @@
 // Exposes window.__cooProject; main.js imports and initializes.
 // ============================================================
 
-export const COO_BUILD = 9; // v9: project-wide pose (log model.pose, admins write; packs carry it); v8: pose scale (unit fixes) + workbook Scale column, comma decimals read; v7: per-file pose (x,y,z,rot) on expectedModels + workbook columns
+export const COO_BUILD = 11; // v11: offset tagged offsetAxes "ifc"; untagged offsets (maybe scene axes) are ignored and re-derived; v10: "Export date:" in local time (exportDateStamp, shared with coo-excel-info); v9: project-wide pose (log model.pose, admins write; packs carry it); v8: pose scale (unit fixes) + workbook Scale column, comma decimals read; v7: per-file pose (x,y,z,rot) on expectedModels + workbook columns
 const SHARED_TOOL_ID = "ifc-audit";
 const TAG_KEY = "coo_model_tags";
 // pre-project info edits (dropzone bar before any model load): ONE global
@@ -64,6 +65,14 @@ export const PROJECT_INFO_LABELS = {
   type: "Project Type:",
   guid: "Project GUID:",
 };
+
+// "Export date:" value of every INFO sheet: "YYYY-MM-DD HH:MM" in the
+// user's LOCAL time (it was UTC before v10, an hour or more off the
+// clock and the clash "Last run" line in the same sheet).
+export function exportDateStamp(date = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`;
+}
 
 function newUuid() {
   return crypto.randomUUID ? crypto.randomUUID() : "c" + Math.random().toString(36).slice(2);
@@ -329,12 +338,18 @@ export function initCooProjects() {
       const arr = [v.x ?? v[0], v.y ?? v[1], v.z ?? v[2]].map(Number);
       // zero vector = explicit clear (used to heal poisoned records)
       p.offset = arr.every((n) => n === 0) ? null : arr;
+      // callers pass state.projectOffset: IFC axes (Z up), metres
+      p.offsetAxes = p.offset ? "ifc" : null;
       writeReg(reg);
     },
     getOffset() {
       const p = api.current();
       const off = p?.offset && p.offset.length === 3 ? p.offset : null;
       if (!off) return null;
+      // before v11 a box-derived offset was stored in scene axes (Y up), and
+      // the record can't tell: an untagged offset is ignored, the next
+      // georeferenced load derives a tagged one
+      if (p.offsetAxes !== "ifc") return null;
       // offsets are METERS; anything beyond ~1e7 m is a unit-blind era
       // record (mm magnitudes) — never hand it out
       if (Math.hypot(off[0], off[1]) > 1e7) return null;
@@ -867,7 +882,7 @@ export function initCooProjects() {
         [PROJECT_INFO_LABELS.type, d(info.type)],
         [PROJECT_INFO_LABELS.guid, d(api.getInfo().guid)],
         ["Exported by:", me ? me.name + (me.mail ? " <" + me.mail + ">" : "") : "-"],
-        ["Export date:", new Date().toISOString().replace("T", " ").slice(0, 16)],
+        ["Export date:", exportDateStamp()],
         [],
         ...api.expectedModelRows(),
       ];

@@ -67,6 +67,44 @@ body {
   cursor: not-allowed;
 }
 
+/* Side navigation groups (Model, Data, Review): a small label when the
+   sidebar is expanded, only a line when it is collapsed (w-[72px]). */
+#app-sidebar .nav-group {
+  display: flex;
+  align-items: flex-end;
+  height: 0.875rem;
+  margin-top: 0.375rem;
+  padding: 0.375rem 1rem 0.125rem;
+  border-top: 1px solid #e2e8f0;
+  box-sizing: content-box;
+}
+
+#app-sidebar .nav-group-first {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+#app-sidebar .nav-group-label {
+  font-size: 0.6875rem;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+#app-sidebar.w-\[72px\] .nav-group {
+  height: 0;
+  padding: 0;
+  margin-top: 0.375rem;
+  margin-bottom: 0.5rem;
+}
+
+#app-sidebar.w-\[72px\] .nav-group-first {
+  display: none;
+}
+
 .tab-icon {
   width: 24px;
   text-align: center;
@@ -93,6 +131,33 @@ body {
   display: block;
   outline: none;
   cursor: default;
+}
+
+#three-container canvas.daylight-refinement {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  display: none;
+}
+
+/* Live frames and coarse rest levels trace one pixel per block. Keep the blocks sharp. */
+#three-container canvas.daylight-refinement[data-live],
+#three-container canvas.daylight-refinement[data-level] {
+  image-rendering: pixelated;
+}
+
+.daylight-progress {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--bg-surface, white);
+  color: var(--text-muted, #475569);
+  font-size: 12px;
+  pointer-events: none;
 }
 
 /* ============================================================ */
@@ -156,6 +221,32 @@ body {
   animation: none !important;
 }
 
+/* Center the toolbars together. Narrow viewports place Daylight above the main row. */
+.viewer-toolbar-dock {
+  position: absolute;
+  inset: auto 8px 24px;
+  display: flex;
+  flex-wrap: wrap-reverse;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 8px;
+  z-index: 20;
+  pointer-events: none;
+}
+.viewer-toolbar-dock > .viewer-controls {
+  position: relative;
+  inset: auto;
+  transform: none;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 100%;
+  pointer-events: auto;
+}
+.viewer-toolbar-dock > [hidden] { display: none; }
+.viewer-tablet .viewer-toolbar-dock { bottom: calc(var(--tablet-toolbar-height) + 8px); justify-content: flex-end; }
+.viewer-tablet .viewer-controls[data-daylight-toolbar]:not([hidden]) { display: flex !important; }
+.viewer-tablet [data-daylight-toolbar] .viewer-btn { min-width: 48px; height: 48px; }
+
 .viewer-controls-unused {
   --bim-button¦hover--bgc: #f1f5f9;
   --bim-button¦hover--c: #818cf8;
@@ -189,6 +280,11 @@ body {
   transition: none !important;
 }
 
+.viewer-controls, .tablet-toolbar, .tablet-tools-sheet {
+  --viewer-tool-selected-bg: #eef2ff;
+  --viewer-tool-selected-fg: #2563eb;
+}
+
 .viewer-btn {
   display: inline-flex;
   align-items: center;
@@ -213,8 +309,8 @@ body {
 
 .viewer-btn.active,
 .viewer-btn[active] {
-  background: var(--color-accent-light);
-  color: var(--color-accent);
+  background: var(--viewer-tool-selected-bg, var(--color-accent-light));
+  color: var(--viewer-tool-selected-fg, var(--color-accent));
   border-color: var(--color-accent-lighthov);
 }
 
@@ -285,6 +381,118 @@ body {
 
 .viewer-menu-item span {
   line-height: 1;
+}
+
+/* Divides the tools menu into data, coordination, visualization and export. */
+.viewer-menu-separator {
+  height: 1px;
+  margin: 0 4px;
+  flex: none;
+  background: var(--border-light);
+}
+
+/* Section plane handle (src/section-handles.js). The element is the hit
+   area; ::after draws the dot. Lives in the CSS2D layer, whose container
+   has pointer-events: none, so the handle turns them back on. */
+.section-handle {
+  width: 34px;
+  height: 34px;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+
+.section-handle::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 20px;
+  height: 20px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--color-accent);
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
+}
+
+/* Clash zone faces: the dot takes the zone colour, which can be pale
+   (classifier palette): a dark ring and a white halo keep it visible */
+.section-handle[data-kind="zone"]::after {
+  border-color: #0f172a;
+  box-shadow: 0 0 0 2px #ffffff, 0 1px 5px rgba(0, 0, 0, 0.55);
+}
+
+.section-handle:hover::after {
+  width: 24px;
+  height: 24px;
+}
+
+/* Normal vector: a 1 px line from the dot centre, turned and shortened in
+   JS towards the kept side; the dot (::after) is drawn over its start */
+.section-handle-pointer {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.section-handle-line {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 56px;
+  height: 1px;
+  background: var(--color-accent);
+}
+
+/* Seen along the normal: symbol on the dot instead of the line */
+.section-handle-glyph {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.section-handle-glyph svg {
+  display: none;
+  width: 18px;
+  height: 18px;
+  color: #ffffff;
+  stroke-width: 2.5;
+}
+
+.section-handle[data-view="toward"] .section-handle-pointer,
+.section-handle[data-view="away"] .section-handle-pointer {
+  display: none;
+}
+
+.section-handle[data-view="toward"] .section-handle-glyph .is-toward,
+.section-handle[data-view="away"] .section-handle-glyph .is-away {
+  display: block;
+}
+
+.section-handle[data-view="toward"]::after,
+.section-handle[data-view="away"]::after {
+  width: 24px;
+  height: 24px;
+}
+
+/* e.g. Clear sections while nothing is cut */
+.viewer-menu-item:disabled,
+.viewer-menu-item:disabled:hover {
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .viewer-controls,
@@ -1616,9 +1824,12 @@ body.prop-resizing {
    coexists with the right-side Properties/BCF panel during clash review. */
 .clash-nav-popup {
   position: fixed;
-  top: 48px;
-  /* clears the fixed top bar (body pt-12) */
-  bottom: 0;
+  /* follows the 3D view's box (src/main.js syncLeftDockFrame): below the
+     top bar (and the External Data toolbar), above an open bottom panel;
+     defaults = top bar only, window bottom
+     (.claude/left-dock-bottom-panel-plan.md) */
+  top: var(--left-dock-top, 48px);
+  bottom: var(--left-dock-bottom, 0px);
   left: var(--app-sidebar-w, 72px);
   /* clears the nav rail; follows expand */
   width: 380px;
@@ -1674,5 +1885,123 @@ body.prop-resizing {
 }
 
 .coo-models-popup.closed {
+  display: none;
+}
+
+/* Close button of a docked bottom panel next to its search box (Attributes
+   Explorer #qcp-dock-close, External Data .ext-dock-x): same look as the
+   Compare / Insights / Structure check close (.cmp-x / .ins-x values) */
+.dock-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.dock-x:hover {
+  color: #475569;
+}
+
+.dock-x svg {
+  width: 16px;
+  height: 16px;
+}
+
+.dock-x.hidden {
+  display: none;
+}
+
+/* External Data: the toolbar is shared with the full page; the close
+   button shows only while the toolbar sits in the dock slot */
+.ext-dock-x {
+  display: none;
+}
+
+#ext-dock-top .ext-dock-x {
+  display: inline-flex;
+}
+
+html.dark .dock-x {
+  color: #a3a3a3;
+}
+
+html.dark .dock-x:hover {
+  color: #f5f5f5;
+}
+
+/* Minimap (P16): top right, under the home and rotate buttons, which
+   widen to its width while it shows (D99, revised 2026-12-14). Grey top
+   picture with the camera dot and cone, drawn by src/nav-minimap-view.js. */
+.viewer-gizmo-cluster.viewer-gizmo-cluster--map {
+  box-sizing: border-box;
+  width: 160px;
+}
+.viewer-gizmo-cluster--map .viewer-gizmo-btn {
+  flex: 1 1 0;
+  width: auto;
+}
+.viewer-minimap {
+  box-sizing: border-box;
+  position: absolute;
+  top: 54px;
+  right: 12px;
+  z-index: 20;
+  /* flat, like the button cluster above it */
+  border: 1px solid var(--viewer-ui-border, var(--border-light));
+  border-radius: 6px;
+  background: var(--viewer-ui-surface, #ffffff);
+  box-shadow: none;
+  overflow: hidden;
+  touch-action: none;
+}
+.viewer-minimap.hidden {
+  display: none;
+}
+.viewer-minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+.viewer-minimap-refresh {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--viewer-ui-text, #475569);
+  opacity: 0.55;
+  cursor: pointer;
+}
+.viewer-minimap-refresh:hover {
+  opacity: 1;
+  background: rgba(100, 116, 139, 0.15);
+}
+.viewer-minimap-refresh svg {
+  width: 14px;
+  height: 14px;
+}
+.viewer-minimap-note {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 4px;
+  font-size: 10px;
+  text-align: center;
+  color: var(--viewer-ui-text, #475569);
+  pointer-events: none;
+}
+.viewer-minimap-note.hidden {
   display: none;
 }

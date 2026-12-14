@@ -251,12 +251,6 @@
   background: rgba(79, 70, 229, 0.25);
 }
 
-#qcp-btn-explorer-dock.active,
-#qcp-btn-outliner.active {
-  color: #2563eb;
-  background: #eef2ff;
-}
-
 /* ---------- horizontal + vertical scroll for the grid (esp. docked) ---------- */
 #tabulator-grid .tabulator-tableholder {
   overflow-x: auto !important;
@@ -310,6 +304,31 @@
 #tabulator-grid .qcp-hf-icon.qcp-hf-active {
   color: #2563eb;
   background: #eef2ff;
+}
+
+/* P21: new property column (Add property) */
+#tabulator-grid .qcp-hf-icon.qcp-hf-remove {
+  font-size: 13px;
+  line-height: 10px;
+}
+
+#tabulator-grid .qcp-col-new {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+html.ifc-viewer-app.dark #tabulator-grid .qcp-col-new {
+  color: #5eead4;
+}
+
+/* P21: a value that creates the property on save */
+#tabulator-grid .tabulator-cell.qcp-cell-added {
+  box-shadow: inset 3px 0 0 #14b8a6;
+  color: #0f766e;
+}
+
+html.ifc-viewer-app.dark #tabulator-grid .tabulator-cell.qcp-cell-added {
+  color: #5eead4;
 }
 
 .qcp-hf-pop {

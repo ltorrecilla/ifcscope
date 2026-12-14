@@ -14,6 +14,8 @@
 //   simplifyDP            — Douglas-Peucker reduction
 //   closeRing / openRing  — toggle whether last point repeats the first
 //   bbox                  — bounding box [minX, minY, maxX, maxY]
+//   mergeCollinearSegments — fuse touching collinear segments
+//   weldEndpoints         — snap near-coincident segment endpoints
 //
 // All algorithms are O(n) or O(n log n). No heap allocations in hot loops
 // beyond array growth.
@@ -270,50 +272,282 @@ export function bbox(points) {
 //   angTol  — direction tolerance, radians (default ~0.5°)
 //   perpTol — max perpendicular distance to count as the same line (model units)
 //   joinTol — max gap along the line to still merge (model units)
+//
+// Robust to float32 noise on rotated lines far from the origin:
+//   - offsets are measured from the input bbox centre, not (0, 0);
+//   - grid buckets only index candidates; the 3x3 neighbours are checked and
+//     the match is decided geometrically, so a bucket edge never splits a line;
+//   - angle buckets wrap at ±90°, so near-vertical lines stay together;
+//   - each cluster line is a length-weighted fit of its pieces;
+//   - span ends are the original input vertices (no re-projection drift).
 export function mergeCollinearSegments(segments, opts = {}) {
   if (!segments || segments.length < 2) return segments ? segments.slice() : [];
   const angTol = Number.isFinite(opts.angTol) ? opts.angTol : 0.0087; // ~0.5°
   const perpTol = Number.isFinite(opts.perpTol) ? opts.perpTol : 1e-3; // 1 mm
   const joinTol = Number.isFinite(opts.joinTol) ? opts.joinTol : 1e-3; // 1 mm
+  const cosTol = Math.cos(angTol);
+  const nAng = Math.max(1, Math.round(Math.PI / angTol)); // angle buckets over 180°
 
-  const clusters = new Map();
+  // Local reference point: bbox centre of all endpoints.
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const seg of segments) {
     if (!seg || seg.length !== 2) continue;
+    for (const p of seg) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+  }
+  const rx = Number.isFinite(minX) ? (minX + maxX) / 2 : 0;
+  const ry = Number.isFinite(minY) ? (minY + maxY) / 2 : 0;
+  // Offset bucket width: two lines that pass the geometric test can differ in
+  // offset by up to perpTol + R·angTol (R = max distance from the reference),
+  // so ±1 bucket of this width never misses a match.
+  const R = Number.isFinite(minX) ? Math.hypot(maxX - minX, maxY - minY) / 2 : 0;
+  const cW = perpTol + R * angTol;
+
+  // Longest first: clusters are seeded by pieces with reliable directions, so
+  // a tiny noisy piece never defines a line that rejects the long ones.
+  const items = [];
+  for (const seg of segments) {
+    if (!seg || seg.length !== 2) continue;
+    const len = Math.hypot(seg[1][0] - seg[0][0], seg[1][1] - seg[0][1]);
+    if (len > 0) items.push({ seg, len });         // zero-length — drop
+  }
+  items.sort((a, b) => b.len - a.len);
+
+  const grid = new Map();   // "ai:ci" → [cluster]
+  const clusters = [];
+  for (const { seg, len } of items) {
     const p1 = seg[0], p2 = seg[1];
     let dx = p2[0] - p1[0], dy = p2[1] - p1[1];
-    const len = Math.hypot(dx, dy);
-    if (len === 0) continue;                       // zero-length — drop
     dx /= len; dy /= len;
     if (dx < 0 || (dx === 0 && dy < 0)) { dx = -dx; dy = -dy; } // canonical dir
-    const angle = Math.atan2(dy, dx);              // (-π/2, π/2]
-    const c = -dy * p1[0] + dx * p1[1];            // signed perp offset
-    const key = Math.round(angle / angTol) + ":" + Math.round(c / perpTol);
-    let cl = clusters.get(key);
-    if (!cl) { cl = { dx, dy, p0: p1, intervals: [] }; clusters.set(key, cl); }
-    const t1 = (p1[0] - cl.p0[0]) * cl.dx + (p1[1] - cl.p0[1]) * cl.dy;
-    const t2 = (p2[0] - cl.p0[0]) * cl.dx + (p2[1] - cl.p0[1]) * cl.dy;
-    cl.intervals.push(t1 < t2 ? [t1, t2] : [t2, t1]);
+    const x1 = p1[0] - rx, y1 = p1[1] - ry;
+    const x2 = p2[0] - rx, y2 = p2[1] - ry;
+    const angle = Math.atan2(dy, dx);              // [-π/2, π/2]
+    const c = -dy * x1 + dx * y1;                  // signed perp offset (local)
+    // Bucket keys. Angle buckets wrap at ±90°; wrapping flips the canonical
+    // direction, which flips the sign of the offset.
+    let ai = Math.floor((angle + Math.PI / 2) / angTol);
+    let cKey = c;
+    if (ai >= nAng) { ai -= nAng; cKey = -c; }
+    const ci = Math.floor(cKey / cW);
+
+    // Find a matching cluster among neighbour buckets.
+    let match = null;
+    for (let da = -1; da <= 1 && !match; da++) {
+      let nai = ai + da, ncBase = ci;
+      if (nai < 0 || nai >= nAng) {
+        nai = ((nai % nAng) + nAng) % nAng;
+        ncBase = Math.floor(-cKey / cW);
+      }
+      for (let dc = -1; dc <= 1 && !match; dc++) {
+        const bucket = grid.get(nai + ":" + (ncBase + dc));
+        if (!bucket) continue;
+        for (const cl of bucket) {
+          const ux = cl.sx / cl.w, uy = cl.sy / cl.w;
+          const ul = Math.hypot(ux, uy);
+          if (Math.abs(dx * ux + dy * uy) / ul < cosTol) continue;
+          const cx = cl.mx / cl.w, cy = cl.my / cl.w;
+          const nx = -uy / ul, ny = ux / ul;
+          if (Math.abs((x1 - cx) * nx + (y1 - cy) * ny) > perpTol) continue;
+          if (Math.abs((x2 - cx) * nx + (y2 - cy) * ny) > perpTol) continue;
+          match = cl;
+          break;
+        }
+      }
+    }
+
+    if (!match) {
+      match = { sx: 0, sy: 0, mx: 0, my: 0, w: 0, segs: [] };
+      clusters.push(match);
+      const key = ai + ":" + ci;
+      let bucket = grid.get(key);
+      if (!bucket) { bucket = []; grid.set(key, bucket); }
+      bucket.push(match);
+    }
+    // Orient this piece with the cluster before adding its weight.
+    const flip = match.w > 0 && dx * match.sx + dy * match.sy < 0;
+    match.sx += (flip ? -dx : dx) * len;
+    match.sy += (flip ? -dy : dy) * len;
+    match.mx += ((x1 + x2) / 2) * len;
+    match.my += ((y1 + y2) / 2) * len;
+    match.w += len;
+    match.segs.push(seg);
   }
 
   const out = [];
-  for (const cl of clusters.values()) {
-    cl.intervals.sort((a, b) => a[0] - b[0]);
-    let s = cl.intervals[0][0], e = cl.intervals[0][1];
-    for (let i = 1; i < cl.intervals.length; i++) {
-      const ns = cl.intervals[i][0], ne = cl.intervals[i][1];
-      if (ns <= e + joinTol) { if (ne > e) e = ne; }
-      else { out.push(spanToSeg(cl, s, e)); s = ns; e = ne; }
+  for (const cl of clusters) {
+    let ux = cl.sx, uy = cl.sy;
+    const ul = Math.hypot(ux, uy);
+    ux /= ul; uy /= ul;
+    if (ux < 0 || (ux === 0 && uy < 0)) { ux = -ux; uy = -uy; } // canonical dir
+    const proj = (p) => p[0] * ux + p[1] * uy;
+    const ivs = cl.segs.map(([a, b]) => {
+      const ta = proj(a), tb = proj(b);
+      return ta <= tb ? { s: ta, e: tb, ps: a, pe: b } : { s: tb, e: ta, ps: b, pe: a };
+    });
+    ivs.sort((a, b) => a.s - b.s);
+    let cur = { ...ivs[0] };
+    for (let i = 1; i < ivs.length; i++) {
+      const iv = ivs[i];
+      if (iv.s <= cur.e + joinTol) {
+        if (iv.e > cur.e) { cur.e = iv.e; cur.pe = iv.pe; }
+      } else {
+        out.push([[cur.ps[0], cur.ps[1]], [cur.pe[0], cur.pe[1]]]);
+        cur = { ...iv };
+      }
     }
-    out.push(spanToSeg(cl, s, e));
+    out.push([[cur.ps[0], cur.ps[1]], [cur.pe[0], cur.pe[1]]]);
   }
   return out;
 }
 
-function spanToSeg(cl, s, e) {
-  return [
-    [cl.p0[0] + cl.dx * s, cl.p0[1] + cl.dy * s],
-    [cl.p0[0] + cl.dx * e, cl.p0[1] + cl.dy * e],
-  ];
+// ─── Endpoint welding ────────────────────────────────────────────────────────
+// Snap segment endpoints that lie within `tol` of each other to their common
+// mean point, closing hairline gaps at corners. Only endpoints are welded
+// (no T-junction snapping). Segments that collapse below `tol` are dropped.
+// Returns { segments, moved, dropped }.
+export function weldEndpoints(segments, tol = 5e-4) {
+  const segs = (segments || []).filter((s) => s && s.length === 2);
+  const n = segs.length * 2;
+  if (n === 0 || !(tol > 0)) return { segments: segs.slice(), moved: 0, dropped: 0 };
+  const pt = (i) => segs[i >> 1][i & 1];
+
+  // Union-find over endpoints, candidates via a tol-sized grid.
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  const find = (i) => {
+    while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  const grid = new Map();
+  const tol2 = tol * tol;
+  for (let i = 0; i < n; i++) {
+    const p = pt(i);
+    const gx = Math.floor(p[0] / tol), gy = Math.floor(p[1] / tol);
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        const cell = grid.get((gx + ox) + ":" + (gy + oy));
+        if (!cell) continue;
+        for (const j of cell) {
+          const q = pt(j);
+          const ddx = p[0] - q[0], ddy = p[1] - q[1];
+          if (ddx * ddx + ddy * ddy <= tol2) {
+            const ri = find(i), rj = find(j);
+            if (ri !== rj) parent[ri] = rj;
+          }
+        }
+      }
+    }
+    const key = gx + ":" + gy;
+    const cell = grid.get(key);
+    if (cell) cell.push(i); else grid.set(key, [i]);
+  }
+
+  // Mean point per group.
+  const sum = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i), p = pt(i);
+    const s = sum.get(r);
+    if (s) { s[0] += p[0]; s[1] += p[1]; s[2]++; }
+    else sum.set(r, [p[0], p[1], 1]);
+  }
+
+  let moved = 0, dropped = 0;
+  const out = [];
+  for (let k = 0; k < segs.length; k++) {
+    const ends = [0, 1].map((e) => {
+      const i = k * 2 + e, p = pt(i);
+      const s = sum.get(find(i));
+      if (s[2] === 1) return [p[0], p[1]];
+      const q = [s[0] / s[2], s[1] / s[2]];
+      if (q[0] !== p[0] || q[1] !== p[1]) moved++;
+      return q;
+    });
+    if (Math.hypot(ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]) < tol) { dropped++; continue; }
+    out.push(ends);
+  }
+  return { segments: out, moved, dropped };
+}
+
+// ─── Polyline chaining ───────────────────────────────────────────────────────
+// Joins segments that share an endpoint into polylines (DXF S5, 2026-11-26).
+// Endpoints must match exactly: run after weldEndpoints(), which snaps
+// near-coincident ends to one shared point.
+// A chain continues only through points where exactly two segments meet;
+// T-junctions and crossings end chains, so no polyline ever branches.
+// A chain that returns to its start is closed. Single segments, and two
+// segments joining the same two points, stay plain segments.
+// Returns { polylines: [{ points, closed }], segments: [[a, b]] }.
+// Input is not mutated; point arrays are reused, not copied.
+export function chainSegments(segments) {
+  const segs = (segments || []).filter((s) => s && s.length === 2);
+  const key = (p) => p[0] + "," + p[1];
+  const ends = segs.map((s) => [key(s[0]), key(s[1])]);
+
+  // point key → indices of the segments touching it
+  const incident = new Map();
+  segs.forEach((s, i) => {
+    if (ends[i][0] === ends[i][1]) return; // zero length: never chained
+    for (const k of ends[i]) {
+      const list = incident.get(k);
+      if (list) list.push(i); else incident.set(k, [i]);
+    }
+  });
+  const degree = (k) => incident.get(k)?.length || 0;
+  const used = new Uint8Array(segs.length);
+
+  // Walks from point key `fromKey` along segment `first` while the next
+  // point has degree 2. Returns the point list and the end key.
+  const walk = (first, fromKey) => {
+    const startIdx = ends[first][0] === fromKey ? 0 : 1;
+    const points = [segs[first][startIdx], segs[first][1 - startIdx]];
+    let atKey = ends[first][1 - startIdx];
+    used[first] = 1;
+    while (degree(atKey) === 2) {
+      const next = incident.get(atKey).find((j) => !used[j]);
+      if (next === undefined) break; // back at the start of a loop
+      used[next] = 1;
+      const idx = ends[next][0] === atKey ? 0 : 1;
+      points.push(segs[next][1 - idx]);
+      atKey = ends[next][1 - idx];
+    }
+    return { points, endKey: atKey };
+  };
+
+  const polylines = [];
+  const single = [];
+  const emit = (points, closed) => {
+    const count = points.length - 1; // segments walked
+    if (count === 1 || (closed && count === 2)) {
+      for (let i = 0; i < count; i++) single.push([points[i], points[i + 1]]);
+      return;
+    }
+    polylines.push({ points: closed ? points.slice(0, -1) : points, closed });
+  };
+
+  // 1. Open chains start at chain ends and junctions (degree ≠ 2).
+  for (const [k, list] of incident) {
+    if (list.length === 2) continue;
+    for (const i of list) {
+      if (used[i]) continue;
+      const { points } = walk(i, k);
+      emit(points, false);
+    }
+  }
+  // 2. What is left forms closed loops (every point has degree 2).
+  for (let i = 0; i < segs.length; i++) {
+    if (used[i] || ends[i][0] === ends[i][1]) continue;
+    const { points, endKey } = walk(i, ends[i][0]);
+    emit(points, endKey === ends[i][0]);
+  }
+  // Zero-length input segments pass through untouched.
+  segs.forEach((s, i) => { if (ends[i][0] === ends[i][1]) single.push(s); });
+
+  return { polylines, segments: single };
 }
 
 // ============================================================
@@ -467,7 +701,98 @@ export function _testGeometry() {
     const m = mergeCollinearSegments([[[0, 0], [1, 0]], [[1, 0], [1, 1]]]);
     ok(m.length === 2, "merge: perpendicular not merged");
   }
+  // Rotated edge split into float32 pieces, far from the origin.
+  const f32 = Math.fround;
+  const rotatedPieces = (ox, oy, deg, cuts) => {
+    const a = (deg * Math.PI) / 180;
+    const P = (t) => [f32(ox + Math.cos(a) * t), f32(oy + Math.sin(a) * t)];
+    const segs = [];
+    for (let i = 0; i < cuts.length - 1; i++) segs.push([P(cuts[i]), P(cuts[i + 1])]);
+    return { segs, start: P(cuts[0]), end: P(cuts[cuts.length - 1]) };
+  };
+  // 18. merge: rotated 62°, 300 m from origin → 1 line
+  {
+    let bad = 0;
+    for (let k = 0; k < 50; k++) {
+      const cuts = [0, 0.004, 0.41, 0.9, 1.37, 1.6, 2.2, 2.5].map((c) => c + k * 1e-3);
+      const { segs } = rotatedPieces(250 + k * 0.37, 180 - k * 0.21, 62 + k * 0.5, cuts);
+      if (mergeCollinearSegments(segs).length !== 1) bad++;
+    }
+    ok(bad === 0, `merge: rotated far edges → 1 line (failed ${bad}/50)`);
+  }
+  // 19. merge: offsets straddling a 1 mm bucket edge → 1 line
+  {
+    const m = mergeCollinearSegments([[[0, 0.00049], [1, 0.00049]], [[1, 0.00051], [2, 0.00051]]]);
+    ok(m.length === 1, `merge: bucket edge straddle → 1 (got ${m.length})`);
+  }
+  // 20. merge: near-vertical noise on both sides of 90° → 1 line
+  {
+    const m = mergeCollinearSegments([[[0, 0], [1e-9, 1]], [[1e-9, 1], [0, 2]]]);
+    ok(m.length === 1, `merge: vertical wrap → 1 (got ${m.length})`);
+  }
+  // 21. merge: span ends are the original extreme vertices
+  {
+    const { segs, start, end } = rotatedPieces(120, -75, 33, [0, 0.3, 1.1, 1.9, 3]);
+    const m = mergeCollinearSegments(segs.slice().reverse());
+    const pts = m[0] || [];
+    const has = (p) => pts.some((q) => q[0] === p[0] && q[1] === p[1]);
+    ok(m.length === 1 && has(start) && has(end), "merge: span ends are original vertices");
+  }
+  // 22. weld: corner gap of 0.2 mm closed
+  {
+    const r = weldEndpoints([[[0, 0], [1, 0]], [[1.0002, 0.0001], [1, 1]]], 5e-4);
+    const a = r.segments[0][1], b = r.segments[1][0];
+    ok(a[0] === b[0] && a[1] === b[1] && r.moved === 2, "weld: corner gap closed");
+  }
+  // 23. weld: door gap (> tol) stays open
+  {
+    const r = weldEndpoints([[[0, 0], [1, 0]], [[1.9, 0], [3, 0]]], 5e-4);
+    ok(r.moved === 0 && r.segments.length === 2, "weld: door gap kept");
+  }
+  // 24. weld: segment shorter than tol collapses and is dropped
+  {
+    const r = weldEndpoints([[[0, 0], [1, 0]], [[1, 0], [1.0003, 0]], [[1.0003, 0], [1.0003, 1]]], 5e-4);
+    ok(r.dropped === 1 && r.segments.length === 2, `weld: sliver dropped (got ${r.segments.length})`);
+  }
 
+  // 25. chain: an L of two segments → one open polyline, 3 points
+  {
+    const r = chainSegments([[[0, 0], [1, 0]], [[1, 0], [1, 1]]]);
+    ok(r.polylines.length === 1 && r.segments.length === 0 && r.polylines[0].points.length === 3 && !r.polylines[0].closed,
+      "chain: L → 1 open polyline");
+  }
+  // 26. chain: a square drawn in mixed directions → one closed polyline, 4 points
+  {
+    const r = chainSegments([[[0, 0], [1, 0]], [[1, 1], [1, 0]], [[1, 1], [0, 1]], [[0, 0], [0, 1]]]);
+    const pl = r.polylines[0];
+    ok(r.polylines.length === 1 && pl.closed && pl.points.length === 4 && r.segments.length === 0,
+      "chain: square → 1 closed polyline, 4 points");
+  }
+  // 27. chain: T-junction breaks chains, nothing branches
+  {
+    const r = chainSegments([[[0, 0], [1, 0]], [[1, 0], [2, 0]], [[1, 0], [1, 1]]]);
+    ok(r.polylines.length === 0 && r.segments.length === 3, `chain: T keeps 3 lines (got ${r.polylines.length} pl, ${r.segments.length} lines)`);
+  }
+  // 28. chain: single segment and disjoint segments stay lines
+  {
+    const r = chainSegments([[[0, 0], [1, 0]], [[5, 5], [6, 5]]]);
+    ok(r.polylines.length === 0 && r.segments.length === 2, "chain: lone segments stay lines");
+  }
+  // 29. chain: two segments between the same two points stay lines
+  {
+    const r = chainSegments([[[0, 0], [1, 0]], [[1, 0], [0, 0]]]);
+    ok(r.polylines.length === 0 && r.segments.length === 2, "chain: 2-segment loop stays lines");
+  }
+  // 30. chain: every input segment is used exactly once
+  {
+    const segs = [];
+    for (let i = 0; i < 20; i++) segs.push([[i, 0], [i + 1, 0]]);            // open run of 20
+    segs.push([[5, 0], [5, 3]], [[5, 3], [6, 3]]);                             // branch at x=5
+    segs.push([[10, 10], [11, 10]], [[11, 10], [11, 11]], [[11, 11], [10, 10]]); // triangle
+    const r = chainSegments(segs);
+    const used = r.segments.length + r.polylines.reduce((n, p) => n + p.points.length - (p.closed ? 0 : 1), 0);
+    ok(used === segs.length, `chain: all ${segs.length} segments accounted for (got ${used})`);
+  }
   console.log(`[geometry] ${pass}/${pass + fail} tests passed`);
   return { pass, fail };
 }

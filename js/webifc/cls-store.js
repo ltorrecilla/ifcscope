@@ -28,11 +28,57 @@
 //   - a human "Resolved" is not replayed onto a re-found clash (the
 //     geometry contradicts it); its comment is
 // Pure helpers (mergeClashes, setCounts) are node-testable.
+//
+// Finding kinds (P10 Structure check, D115 / D116, v14): a record may
+// carry kind ("clash" when absent: every record before v14). Structure
+// check findings ("missing", "extra", "opening-*") live in their OWN sets
+// (listStructureSets), keyed by ARC file + STR file in role order, so
+// listSets() and its callers (matrix, relationships, Excel) only ever see
+// clash sets. Their keys start with "aln:" (ALN_KEY_PREFIX); status,
+// comment and decision calls pick the set map by that prefix. Statuses are
+// the clash statuses. One-sided findings keep the present side in a or b,
+// the other null. A re-found structure finding takes all its data from
+// the new run (its kind may change, e.g. moved -> resized) and keeps
+// status, comment, number and human / rule marks.
 // ============================================================
 
-export const CLS_BUILD = 3; // v3: federation-scoped record key (project mode); v2: set.transform (relative pose signature of the run)
+import { applyRules, rulesFromStored, cleanRuleList, countRuleMatches } from "./cls-rules.js";
+import { severityOf, weightsFromStored, cleanWeightList, countWeightMatches } from "./cls-severity.js";
+import { cleanViewList } from "./cls-views.js";
+import { cleanLastRun, newerLastRun } from "./cls-last-run.js";
+import { parseNameTerms } from "./cls-names.js";
 
-export const CLS_STATUSES = ["New", "Active", "Accepted", "Resolved"];
+export const CLS_BUILD = 16; // v16: clash within one model (.claude/cls-self-clash-plan.md S4): project setting selfClash + setSelfClash(), set.selfRules recorded per pair; v15: excluded names (.claude/cls-excluded-names-plan.md E2): project setting excludedNames + setExcludedNames(), set.excludedNames recorded by mergeRun; v14: finding kinds + structure check sets (P10 A5: kind, ALN_KEY_PREFIX, listStructureSets / mergeStructureRun, kindCounts, structure keys in status / comment / decisions); v13: scoped runs (mergeRun scope: clashes outside the zones keep their status, delta.outside; set.scope signature); v12: quiet run merges (mergeRun quiet option: redraw <= every 2 s, save <= every 30 s) + flushRun; v11: mergeRun stores the exclusions the run really used (runResult.excluded); v10: IFCSITE in CLS_NON_3D (survey / base point markers are not clash-tested); v9: element-box cache key v4 (project offset + frame tag really in the key); v8: settings.lastRun (whole-run record: getLastRun / setLastRun, shared via snapshotSource / ingestSets, cleared by clearAll); v7: saved user views (settings.views, getViews / setViewList); v6: class-pair weights (settings.weights, project weights read-only), cached severityOf; v5: editable rule lists (setRuleList), project rule file (setProjectRules, read-only), live counts; v4: status "Expected" + expected-clash rules (cls-rules.js), c.human / c.rule; v3: federation-scoped record key (project mode); v2: set.transform (relative pose signature of the run)
+
+// "Expected": set by an expected-clash rule (c.rule = rule id) or by a
+// human. Closed like Accepted: never counted as open.
+export const CLS_STATUSES = ["New", "Active", "Accepted", "Expected", "Resolved"];
+
+// Finding kinds (D115, D118). "clash" is the default of every record
+// without a kind.
+export const CLS_FINDING_KINDS = ["clash", "missing", "extra", "opening-missing", "opening-extra", "opening-provision", "opening-moved", "opening-resized"];
+export const ALN_KEY_PREFIX = "aln:";
+export function findingKindOf(c) {
+  return (c && c.kind) || "clash";
+}
+export function isStructureKey(key) {
+  return String(key || "").startsWith(ALN_KEY_PREFIX);
+}
+// Structure set key: ARC file and STR file in ROLE order (a swap of the
+// two roles is another check, D106). splitPairKey gives { a: arc, b: str }.
+export function structureKeyOf(arcFile, strFile) {
+  return String(arcFile) + "\u001F" + String(strFile);
+}
+// what a re-found structure finding keeps from its stored record
+const STRUCTURE_KEEP = ["status", "comment", "createdAt", "num", "human", "rule"];
+
+// Human decision marks (step 3): every status a person sets, imports or
+// receives from the shared log sets c.human and drops c.rule, so rules
+// never override a person. Rule marks (c.rule) are derived, never shared.
+function markHuman(c) {
+  c.human = true;
+  delete c.rule;
+}
 
 const DB_NAME = "liteaeco-cls";
 const DB_VERSION = 2;
@@ -58,6 +104,10 @@ export const CLS_NON_3D = new Set([
   "IFCBUILDING",
   "IFCBUILDINGSTOREY",
   "IFCSPATIALZONE",
+  // Site geometry is survey / base point markers or terrain, not a
+  // coordinated element. Markers at the origin in every model also made
+  // every model extent overlap, so no pair could ever count as apart.
+  "IFCSITE",
 ]);
 // TRUE 3D element test (mirrors the qcp/ext class dropdowns): fragments
 // categories also contain type objects (IFC*TYPE), styles, relationships
@@ -118,14 +168,17 @@ export function fingerprintsMatch(fp, meta) {
 }
 
 // existing: Map(key -> record) | plain object; found: engine clash array
-// returns { merged: Map, delta: {added, kept, resolved, revived} }
-export function mergeClashes(existing, found) {
+// inScope(record) (zones plan S4, optional): false for a stored clash the
+// run did not test (an element outside its zones); such a clash keeps its
+// status and counts as delta.outside instead of turning Resolved.
+// returns { merged: Map, delta: {added, kept, resolved, revived, outside} }
+export function mergeClashes(existing, found, inScope = null) {
   const prev =
     existing instanceof Map
       ? existing
       : new Map(Object.entries(existing || {}));
   const merged = new Map();
-  const delta = { added: 0, kept: 0, resolved: 0, revived: 0 };
+  const delta = { added: 0, kept: 0, resolved: 0, revived: 0, outside: 0 };
   const now = Date.now();
 
   for (const c of found) {
@@ -139,6 +192,14 @@ export function mergeClashes(existing, found) {
         updatedAt: now,
       });
       delta.added++;
+    } else if (findingKindOf(c) !== "clash") {
+      // structure finding: data from the new run, decisions from the store
+      const revived = old.status === "Resolved";
+      const rec = { ...c, updatedAt: now };
+      for (const k of STRUCTURE_KEEP) if (old[k] !== undefined) rec[k] = old[k];
+      if (revived) { rec.status = "New"; delete rec.human; delete rec.rule; }
+      merged.set(c.key, rec);
+      revived ? delta.revived++ : delta.kept++;
     } else {
       const revived = old.status === "Resolved";
       merged.set(c.key, {
@@ -151,16 +212,32 @@ export function mergeClashes(existing, found) {
         center: c.center,
         method: c.method,
         box: c.box,
+        // relation follows the new run; a run without it (box-only
+        // result) clears a stale one instead of keeping the old value
+        relation: c.relation,
+        inner: c.inner,
         status: revived ? "New" : old.status,
         updatedAt: now,
       });
+      if (revived) {
+        // the system reset the status: no human or rule decision applies
+        const r = merged.get(c.key);
+        delete r.human;
+        delete r.rule;
+      }
       revived ? delta.revived++ : delta.kept++;
     }
   }
 
-  // everything not found again is resolved (kept for the record)
+  // everything not found again is resolved (kept for the record), unless
+  // a scoped run never looked at it
   for (const [key, old] of prev) {
     if (merged.has(key)) continue;
+    if (inScope && !inScope(old)) {
+      merged.set(key, old);
+      if (old.status !== "Resolved") delta.outside++;
+      continue;
+    }
     if (old.status !== "Resolved") delta.resolved++;
     merged.set(key, { ...old, status: "Resolved", updatedAt: now });
   }
@@ -182,9 +259,10 @@ export function replayDecisions(sets, decisions, pending) {
       if (pending && pending.has(c.key)) continue;     // unsaved local edit wins
       if (c.status === "Resolved") continue;           // vanished: dormant
       let hit = false;
-      if (typeof d.status === "string" && d.status !== "Resolved" &&
-        CLS_STATUSES.includes(d.status) && c.status !== d.status) {
-        c.status = d.status; hit = true;
+      if (typeof d.status === "string" && d.status !== "Resolved" && CLS_STATUSES.includes(d.status)) {
+        // a team decision is a human decision, changed or not
+        if (!c.human || c.rule) { markHuman(c); hit = true; }
+        if (c.status !== d.status) { c.status = d.status; hit = true; }
       }
       if (typeof d.comment === "string" && (c.comment || "") !== d.comment) {
         c.comment = d.comment; hit = true;
@@ -196,13 +274,27 @@ export function replayDecisions(sets, decisions, pending) {
 }
 
 export function setCounts(set) {
-  const counts = { total: 0, New: 0, Active: 0, Accepted: 0, Resolved: 0 };
+  const counts = { total: 0, New: 0, Active: 0, Accepted: 0, Expected: 0, Resolved: 0 };
   for (const c of set.clashes.values()) {
     counts.total++;
     if (counts[c.status] != null) counts[c.status]++;
   }
   counts.open = counts.New + counts.Active;
   return counts;
+}
+
+// Per finding kind: { kind: { total, open, New, Active, Accepted,
+// Expected, Resolved } } (setCounts stays as it was for clash sets).
+export function kindCounts(set) {
+  const out = {};
+  for (const c of set.clashes.values()) {
+    const k = findingKindOf(c);
+    const o = out[k] || (out[k] = { total: 0, open: 0, New: 0, Active: 0, Accepted: 0, Expected: 0, Resolved: 0 });
+    o.total++;
+    if (o[c.status] != null) o[c.status]++;
+    if (c.status === "New" || c.status === "Active") o.open++;
+  }
+  return out;
 }
 
 // ------------------------------------------------------------
@@ -280,20 +372,23 @@ async function dbPut(key, value, storeName = STORE) {
 // given model version is collected once — ever, across sessions.
 // A re-exported model has a new fingerprint and simply misses.
 // ------------------------------------------------------------
-export function elementFpKey(meta, offset) {
-  // v3: key bound to the ACTIVE PROJECT OFFSET, mirroring the fragments
-  // cache. Boxes are collected from fragments whose coordinates depend on
-  // the offset the file was converted with; entries collected under a
+export function elementFpKey(meta, offset, frame = "") {
+  // Key bound to the ACTIVE PROJECT OFFSET, mirroring the fragments cache.
+  // Boxes are collected from fragments whose coordinates depend on the
+  // offset the file was converted with; entries collected under a
   // different (auto-derived) offset live in a displaced frame and produce
   // phantom overlaps against correctly-framed models. Binding the key
   // makes such entries miss and recollect. Offset rounded to mm so float
   // noise cannot fragment the key space.
+  // offset: [x,y,z] | null. frame: the box frame tag of the engine ("f2").
+  // v4: v3 keys held "off:none" for every entry (the panel passed a string,
+  // not the array), so the offset never took part; v4 retires them once.
   const fp = modelFingerprint(meta);
   const off =
     Array.isArray(offset) && offset.length === 3
       ? offset.map((v) => (Math.round(v * 1000) / 1000).toString()).join(",")
       : "none";
-  return `v3::${fp.fileName}::${fp.size}::${fp.lastModified}::off:${off}`;
+  return `v4::${fp.fileName}::${fp.size}::${fp.lastModified}::off:${off}::${frame || "f0"}`;
 }
 
 export function packItems(items) {
@@ -352,17 +447,17 @@ export function unpackItems(p) {
   return out;
 }
 
-export async function cachedElementsGet(meta, offset) {
+export async function cachedElementsGet(meta, offset, frame) {
   try {
-    const rec = await dbGet(elementFpKey(meta, offset), STORE_EL);
+    const rec = await dbGet(elementFpKey(meta, offset, frame), STORE_EL);
     return rec ? unpackItems(rec) : null;
   } catch (e) {
     return null;
   }
 }
-export async function cachedElementsPut(meta, offset, items) {
+export async function cachedElementsPut(meta, offset, items, frame) {
   try {
-    return await dbPut(elementFpKey(meta, offset), packItems(items), STORE_EL);
+    return await dbPut(elementFpKey(meta, offset, frame), packItems(items), STORE_EL);
   } catch (e) {
     return false;
   }
@@ -381,7 +476,16 @@ export function initClsStore() {
   if (store) return store;
 
   const sets = new Map(); // pairKey -> ClashSet
-  let settings = { excludedClasses: [], exclDefaultsApplied: false, clashSeq: 0 }; // project-level run settings
+  const alnSets = new Map(); // structureKeyOf(arc, str) -> structure check set (v14)
+  // the set a status / comment call means: structure keys live apart
+  const setFor = (pairKey, clashKey) => (isStructureKey(clashKey) ? alnSets : sets).get(pairKey);
+  const allSets = () => [...sets.values(), ...alnSets.values()];
+  // project-level run settings; rules = rule list (step 4) or the step 3
+  // {ruleId: on} map, read through rulesFromStored()
+  // excludedNames: name / type terms left out of a run (cls-names.js);
+  // a record saved before E2 has none, which means none
+  // selfClash: test each model against itself too (S4); missing = off
+  let settings = { excludedClasses: [], excludedNames: [], selfClash: false, exclDefaultsApplied: false, clashSeq: 0, rules: {} };
   let loadedProjectKey = null;
   let saveTimer = null;
 
@@ -393,12 +497,59 @@ export function initClsStore() {
   let decisions = null;   // last map from the log, re-applied after runs/loads
   function markPending(pairKey, c, field, value) {
     const cur = pending.get(c.key) || { clashKey: c.key, pairKey, num: c.num || 0 };
+    if (c.kind && c.kind !== "clash") cur.kind = c.kind; // context for the log (v14)
     cur[field] = value;
     pending.set(c.key, cur);
   }
   const emitPending = () => window.dispatchEvent(new CustomEvent("cls-decisions-pending", { detail: { count: pending.size } }));
   function reapply() {
-    return decisions ? replayDecisions(sets.values(), decisions, pending) : 0;
+    const n = decisions ? replayDecisions(allSets(), decisions, pending) : 0;
+    return n + applyRulesTo(sets.values());
+  }
+
+  // ---- expected-clash rules (steps 3-4) ----
+  // Rules run after every load, run, snapshot adoption and decision
+  // replay, so a human decision always lands first and wins.
+  // Source: the project's rule file when the panel hands one over
+  // (opened from project-core, read-only here), else this record's own
+  // list (settings.rules: step 4 array, or the step 3 on/off map).
+  const tagOfModel = (fileName) =>
+    (window.__cooModels?.list?.() || []).find((m) => m.fileName === fileName)?.tag || "";
+  let projectRules = null; // rule list from .liteaeco/clash-rules.json, or null
+  let lastRuleResult = { changed: 0, marked: 0, cleared: 0, byRule: {} };
+  const currentRules = () => projectRules || rulesFromStored(settings.rules);
+  function applyRulesTo(setList) {
+    lastRuleResult = applyRules(setList, currentRules(), tagOfModel);
+    return lastRuleResult.changed;
+  }
+  function reapplyAllRules() {
+    const n = applyRulesTo(sets.values());
+    scheduleSave();
+    emit();
+    return n;
+  }
+
+  // ---- class-pair weights / priority (step 5) ----
+  // Same sources as the rules: the project file when the panel hands one
+  // over (read-only), else this record's own list (settings.weights).
+  // Severity is cached per clash object; sevVersion invalidates the cache
+  // when weights, model tags or the project change.
+  let projectWeights = null;
+  let weightsCache = null;
+  let sevVersion = 0;
+  const sevCache = new WeakMap(); // clash -> { v, sev }
+  const currentWeights = () => weightsCache || (weightsCache = projectWeights || weightsFromStored(settings.weights));
+  function weightsChanged() {
+    weightsCache = null;
+    sevVersion++;
+  }
+  function severityOfClash(c, set) {
+    const hit = sevCache.get(c);
+    if (hit && hit.v === sevVersion) return hit.sev;
+    const tags = set ? { a: tagOfModel(set.sideA), b: tagOfModel(set.sideB) } : {};
+    const sev = severityOf(c, currentWeights(), tags);
+    sevCache.set(c, { v: sevVersion, sev });
+    return sev;
   }
 
   // Project mode: one record per FEDERATION ("project:<name>|fed:<ltf id>").
@@ -414,10 +565,27 @@ export function initClsStore() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 800);
   }
+
+  // ---- quiet run merges ----
+  // A matrix run merges one pair after another. A cls-changed per pair
+  // redrew the clash panel (N x N matrix, list, dashboard) and the
+  // relationships panel every time, and the 800 ms save debounce either
+  // never fired on fast pairs (a crash lost the whole run) or rewrote every
+  // set after each slow pair. Quiet merges redraw at most every RUN_EMIT_MS
+  // and save at most every RUN_SAVE_MS; flushRun() closes the batch.
+  const RUN_EMIT_MS = 2000;
+  const RUN_SAVE_MS = 30000;
+  let runEmitTimer = null, runSaveTimer = null, runDirty = false;
+  function quietChanged() {
+    runDirty = true;
+    if (!runEmitTimer) runEmitTimer = setTimeout(() => { runEmitTimer = null; emit(); }, RUN_EMIT_MS);
+    if (!runSaveTimer) runSaveTimer = setTimeout(() => { runSaveTimer = null; saveNow(); }, RUN_SAVE_MS);
+  }
   async function saveNow() {
     try {
       await dbPut(projectKey(), {
         sets: [...sets.values()].map(serializeSet),
+        alnSets: [...alnSets.values()].map(serializeSet),
         settings,
         savedAt: Date.now(),
       });
@@ -430,18 +598,25 @@ export function initClsStore() {
     if (key === loadedProjectKey) return;
     loadedProjectKey = key;
     sets.clear();
+    alnSets.clear();
     const rec = await dbGet(key);
-    settings = { excludedClasses: [], exclDefaultsApplied: false, clashSeq: 0, ...(rec?.settings || {}) };
+    settings = { excludedClasses: [], excludedNames: [], selfClash: false, exclDefaultsApplied: false, clashSeq: 0, rules: {}, ...(rec?.settings || {}) };
+    settings.excludedNames = parseNameTerms(settings.excludedNames);
+    settings.selfClash = settings.selfClash === true;
     for (const raw of rec?.sets || []) {
       const s = deserializeSet(raw);
       sets.set(s.pairKey, s);
+    }
+    for (const raw of rec?.alnSets || []) {
+      const s = deserializeSet(raw);
+      alnSets.set(s.pairKey, s);
     }
     // legacy records: clashes saved before numbering get IDs now, in a
     // stable order (creation time, then key), continuing the sequence
     {
       let maxNum = settings.clashSeq || 0;
       const missing = [];
-      for (const s of sets.values())
+      for (const s of allSets())
         for (const c of s.clashes.values()) {
           if (c.num) maxNum = Math.max(maxNum, c.num);
           else missing.push(c);
@@ -455,6 +630,7 @@ export function initClsStore() {
         settings.clashSeq = maxNum;
       }
     }
+    weightsChanged(); // another record: its own weights
     if (reapply()) scheduleSave();
     emit();
   }
@@ -491,16 +667,54 @@ export function initClsStore() {
   // must wait for it, or its work is wiped a moment later.
   let loading = loadForProject();
   window.addEventListener("coo-project-changed", () => { loading = loadForProject(); });
+  // discipline tags arrive with the models (IFC2x3 family fallback):
+  // re-apply rules once models are known
+  window.addEventListener("coo-models-changed", () => {
+    sevVersion++; // tags feed the weights too
+    if (applyRulesTo(sets.values())) { scheduleSave(); emit(); }
+  });
 
   const api = {
     ready: () => loading,
     listSets: () => [...sets.values()],
     getSet: (pairKey) => sets.get(pairKey) || null,
+    // structure check sets (v14): never part of listSets()
+    listStructureSets: () => [...alnSets.values()],
+    getStructureSet: (pairKey) => alnSets.get(pairKey) || null,
+    structureKeyOf,
+    structureCounts(pairKey) {
+      const set = alnSets.get(pairKey);
+      return set ? { ...setCounts(set), kinds: kindCounts(set) } : null;
+    },
+    // forget one structure set (or all of them)
+    clearStructure(pairKey = null) {
+      if (pairKey) alnSets.delete(pairKey);
+      else alnSets.clear();
+      scheduleSave();
+      emit();
+    },
     pairKeyOf,
     splitPairKey,
 
     // project-level settings
-    getSettings: () => ({ ...settings, excludedClasses: [...settings.excludedClasses] }),
+    getSettings: () => ({ ...settings, excludedClasses: [...settings.excludedClasses], excludedNames: [...(settings.excludedNames || [])] }),
+    // name / type terms (text or list), cleaned by cls-names.js; unlike the
+    // classes there is no seeded default, so exclDefaultsApplied is untouched
+    setExcludedNames(list) {
+      const next = parseNameTerms(list);
+      if (next.join(",") === (settings.excludedNames || []).join(",")) return;
+      settings.excludedNames = next;
+      scheduleSave();
+      emit();
+    },
+    // clash within one model (Advanced options switch, off by default)
+    setSelfClash(on) {
+      const next = on === true;
+      if (next === (settings.selfClash === true)) return;
+      settings.selfClash = next;
+      scheduleSave();
+      emit();
+    },
     setExcludedClasses(list) {
       settings.excludedClasses = [...new Set((list || []).map(String))].sort();
       // any write settles the defaults question for this project: the
@@ -510,9 +724,93 @@ export function initClsStore() {
       emit();
     },
 
+    // expected-clash rules: the effective list with the number of clashes
+    // each rule currently marks Expected
+    getRules() {
+      const count = {};
+      for (const s of sets.values())
+        for (const c of s.clashes.values())
+          if (c.rule && c.status === "Expected") count[c.rule] = (count[c.rule] || 0) + 1;
+      return currentRules().map((r) => ({ ...r, hits: count[r.id] || 0 }));
+    },
+    // one rule of the current list (no counting: cheap, for row labels)
+    ruleById: (id) => currentRules().find((r) => r.id === id) || null,
+    // true while the project's rule file drives the rules (read-only here)
+    rulesFromProject: () => !!projectRules,
+    // switch one rule of this record's own list. Returns changed count.
+    setRuleOn(id, on) {
+      if (projectRules) return 0;
+      const list = currentRules();
+      const r = list.find((x) => x.id === id);
+      if (!r) return 0;
+      r.on = !!on;
+      settings.rules = list;
+      return reapplyAllRules();
+    },
+    // replace this record's own list (standalone editor). Returns changed count.
+    setRuleList(list) {
+      if (projectRules) return 0;
+      settings.rules = cleanRuleList(list);
+      return reapplyAllRules();
+    },
+    // project rule file (project-core) on / off: null = back to own list
+    setProjectRules(list) {
+      projectRules = Array.isArray(list) ? cleanRuleList(list) : null;
+      return reapplyAllRules();
+    },
+    // live count for the editor: clashes a draft rule would mark now
+    countRuleMatches(rule) {
+      return countRuleMatches(sets.values(), rule, tagOfModel);
+    },
+
+    // ---- class-pair weights (step 5) ----
+    // priority of one clash: { priority, base, weight, row, rank }
+    severityOf: (c, set) => severityOfClash(c, set),
+    // the effective weight rows with how many open clashes each one sets
+    // ---- saved views (step 6): this record's user views ----
+    getViews() {
+      return cleanViewList(settings.views);
+    },
+    setViewList(list) {
+      settings.views = cleanViewList(list);
+      scheduleSave();
+      emit();
+      return settings.views;
+    },
+
+    getWeights() {
+      const list = currentWeights();
+      const count = {};
+      for (const s of sets.values())
+        for (const c of s.clashes.values()) {
+          if (c.status === "Resolved") continue;
+          const row = severityOfClash(c, s).row;
+          if (row) count[row.id] = (count[row.id] || 0) + 1;
+        }
+      return list.map((w) => ({ ...w, hits: count[w.id] || 0 }));
+    },
+    weightsFromProject: () => !!projectWeights,
+    setWeightList(list) {
+      if (projectWeights) return false;
+      settings.weights = cleanWeightList(list);
+      weightsChanged();
+      scheduleSave();
+      emit();
+      return true;
+    },
+    setProjectWeights(list) {
+      projectWeights = Array.isArray(list) ? cleanWeightList(list) : null;
+      weightsChanged();
+      emit();
+    },
+    countWeightMatches(row) {
+      return countWeightMatches(sets.values(), row, tagOfModel);
+    },
+
     // wipe every stored pair for this project (Force re-run "clear all")
     clearAll() {
       sets.clear();
+      delete settings.lastRun; // the results it described are gone
       scheduleSave();
       emit();
     },
@@ -523,9 +821,10 @@ export function initClsStore() {
       let n = 0;
       const now = Date.now();
       for (const r of rows || []) {
-        const c = sets.get(r.pairKey)?.clashes.get(r.clashKey);
+        const c = setFor(r.pairKey, r.clashKey)?.clashes.get(r.clashKey);
         if (!c || c.status === "Resolved" || c.status === status) continue;
         c.status = status;
+        markHuman(c);
         c.updatedAt = now;
         markPending(r.pairKey, c, "status", status);
         n++;
@@ -534,15 +833,30 @@ export function initClsStore() {
       return n;
     },
 
-    // record a finished engine run for a pair
-    mergeRun(metaA, metaB, runResult) {
+    // record a finished engine run for a pair. quiet: part of a run batch
+    // (redraw and save throttled, see quietChanged; end with flushRun)
+    mergeRun(metaA, metaB, runResult, { quiet = false } = {}) {
       const fpA = modelFingerprint(metaA);
       const fpB = modelFingerprint(metaB);
       const pairKey = pairKeyOf(fpA.fileName, fpB.fileName);
       const prev = sets.get(pairKey);
+      // scoped run (zones): only clashes between two tested elements may
+      // resolve. scope.a / scope.b: scopeKeyOf() keys of the run's sides;
+      // a stored record's sides follow THIS run's sides (sideA)
+      const scope = runResult.scope || null;
+      let inScope = null;
+      if (scope && scope.a && scope.b) {
+        const swapped = !!prev && prev.sideA === fpB.fileName && fpA.fileName !== fpB.fileName;
+        const key = (e) => (e && e.guid ? String(e.guid) : "#" + (e ? e.localId : ""));
+        inScope = (c) => {
+          const ea = swapped ? c.b : c.a, eb = swapped ? c.a : c.b;
+          return scope.a.has(key(ea)) && scope.b.has(key(eb));
+        };
+      }
       const { merged, delta } = mergeClashes(
         prev?.clashes || new Map(),
         runResult.clashes || [],
+        inScope,
       );
       const set = {
         pairKey,
@@ -560,8 +874,23 @@ export function initClsStore() {
         // relative pose B -> A of the run ("" = unmoved); the panel's
         // skip-unchanged rule compares it so a repositioned model reruns
         transform: runResult.transform || "",
-        excluded: [...settings.excludedClasses],
+        // classes the run really skipped (sorted): the panel's skip-unchanged
+        // rule compares them with the current choice. Older callers that do
+        // not pass them fall back to the stored project setting.
+        excluded: Array.isArray(runResult.excluded)
+          ? [...new Set(runResult.excluded.map(String))].sort()
+          : [...settings.excludedClasses],
+        // name / type terms the run really applied (sorted, "" list = none).
+        // Callers that do not pass them did not filter by name: record none
+        // (not the project setting), so the skip rule reruns the pair.
+        excludedNames: parseNameTerms(runResult.excludedNames || []),
+        // self pair (one model against itself): the self rules signature
+        // of the run (cls-self.js selfRulesSig); "" = model against model
+        selfRules: typeof runResult.selfRules === "string" ? runResult.selfRules : "",
         ranAt: Date.now(),
+        // zones of the run ("" = whole model): the panel's skip rule
+        // reruns a scoped pair for a whole run (cls-zones.js zoneScopeSig)
+        scope: scope && scope.sig ? String(scope.sig) : "",
         stats: runResult.stats || null,
         clashes: merged,
       };
@@ -572,9 +901,67 @@ export function initClsStore() {
       }
       sets.set(pairKey, set);
       replayDecisions([set], decisions, pending);   // re-found clashes get the team's decisions
+      applyRulesTo([set]);                          // then expected-clash rules
+      const rules = { marked: lastRuleResult.marked, cleared: lastRuleResult.cleared };
+      if (quiet) quietChanged();
+      else { scheduleSave(); emit(); }
+      return { pairKey, delta, counts: setCounts(set), rules };
+    },
+
+    /* Structure check run (P10, v14). arc / str: model metas (role order,
+     * D106); result: { findings: [{ key ("aln:..."), kind, a, b, ... }],
+     * tolerance, options, stats }. Keys without the prefix get it. Statuses,
+     * comments and numbers survive by key, like clash reruns; team
+     * decisions are replayed; expected-clash rules do not apply. */
+    mergeStructureRun(metaArc, metaStr, result = {}) {
+      const fpArc = modelFingerprint(metaArc), fpStr = modelFingerprint(metaStr);
+      const pairKey = structureKeyOf(fpArc.fileName, fpStr.fileName);
+      const prev = alnSets.get(pairKey);
+      const found = [];
+      for (const f of result.findings || []) {
+        if (!f || !f.key) continue;
+        const key = isStructureKey(f.key) ? f.key : ALN_KEY_PREFIX + f.key;
+        found.push({ ...f, key, kind: CLS_FINDING_KINDS.includes(f.kind) && f.kind !== "clash" ? f.kind : "missing", a: f.a || null, b: f.b || null });
+      }
+      const { merged, delta } = mergeClashes(prev?.clashes || new Map(), found);
+      const set = {
+        pairKey,
+        mode: "structure",
+        arc: fpArc,
+        str: fpStr,
+        sideA: fpArc.fileName,
+        sideB: fpStr.fileName,
+        tolerance: result.tolerance,
+        options: result.options || null,
+        ranAt: Date.now(),
+        stats: result.stats || null,
+        clashes: merged,
+      };
+      for (const c of merged.values()) if (!c.num) c.num = ++settings.clashSeq;
+      alnSets.set(pairKey, set);
+      replayDecisions([set], decisions, pending);
       scheduleSave();
       emit();
-      return { pairKey, delta, counts: setCounts(set) };
+      return { pairKey, delta, counts: { ...setCounts(set), kinds: kindCounts(set) } };
+    },
+    isStructureStale(pairKey, metaByFileName) {
+      const set = alnSets.get(pairKey);
+      if (!set) return false;
+      const curA = metaByFileName?.[set.arc.fileName];
+      const curS = metaByFileName?.[set.str.fileName];
+      if (!curA || !curS) return false;
+      return !fingerprintsMatch(set.arc, curA) || !fingerprintsMatch(set.str, curS);
+    },
+
+    // End a run batch: one cls-changed and one save now, when quiet merges
+    // happened. Resolves when the save is written.
+    flushRun() {
+      if (!runDirty) return Promise.resolve();
+      runDirty = false;
+      clearTimeout(runEmitTimer); runEmitTimer = null;
+      clearTimeout(runSaveTimer); runSaveTimer = null;
+      emit();
+      return saveNow();
     },
 
     /* Shared results (project mode, M3): adopt sets decoded from a folder
@@ -582,7 +969,7 @@ export function initClsStore() {
      * the snapshot is never overwritten by an older shared one. clashSeq
      * only ever grows, so tracking numbers never collide across machines.
      * Returns the number of sets adopted. */
-    ingestSets(incoming, { clashSeq = 0 } = {}) {
+    ingestSets(incoming, { clashSeq = 0, lastRun = null } = {}) {
       let adopted = 0;
       for (const s of incoming || []) {
         if (!s || !s.pairKey || !(s.clashes instanceof Map || Array.isArray(s.clashes))) continue;
@@ -594,21 +981,44 @@ export function initClsStore() {
         adopted++;
       }
       if (clashSeq > (settings.clashSeq || 0)) settings.clashSeq = clashSeq;
+      // the shared "Last run" line follows the same newer-wins rule, on
+      // its own: a newer shared run can coexist with newer local pairs
+      const run = newerLastRun(settings.lastRun, lastRun);
+      const runChanged = !!run && run.at !== cleanLastRun(settings.lastRun)?.at;
+      if (runChanged) settings.lastRun = run;
       if (adopted) { reapply(); scheduleSave(); emit(); }
+      else if (runChanged) { scheduleSave(); emit(); }
       return adopted;
     },
 
     /* Serialized sets + seq, the input of the shared snapshot. */
     snapshotSource() {
-      return { sets: [...sets.values()].map(serializeSet), clashSeq: settings.clashSeq || 0 };
+      return {
+        sets: [...sets.values()].map(serializeSet),
+        clashSeq: settings.clashSeq || 0,
+        lastRun: cleanLastRun(settings.lastRun),
+      };
+    },
+
+    /* Whole-run record ("Last run" line, cls-last-run.js), saved with the
+     * results of this record. null when no run was recorded yet. */
+    getLastRun: () => cleanLastRun(settings.lastRun),
+    setLastRun(run) {
+      const r = cleanLastRun(run);
+      if (!r) return null;
+      settings.lastRun = r;
+      scheduleSave();
+      emit();
+      return r;
     },
 
     setStatus(pairKey, clashKey, status) {
-      const set = sets.get(pairKey);
+      const set = setFor(pairKey, clashKey);
       const c = set?.clashes.get(clashKey);
       if (!c || !CLS_STATUSES.includes(status)) return false;
       if (c.status === status) return true;
       c.status = status;
+      markHuman(c);
       c.updatedAt = Date.now();
       markPending(pairKey, c, "status", status);
       scheduleSave();
@@ -617,7 +1027,7 @@ export function initClsStore() {
       return true;
     },
     setComment(pairKey, clashKey, comment) {
-      const set = sets.get(pairKey);
+      const set = setFor(pairKey, clashKey);
       const c = set?.clashes.get(clashKey);
       if (!c) return false;
       const next = String(comment || "");
@@ -653,12 +1063,13 @@ export function initClsStore() {
     applyImportedStatuses(rows) {
       let applied = 0, unknown = 0;
       for (const r of rows || []) {
-        const set = sets.get(r.pairKey);
+        const set = setFor(r.pairKey, r.clashKey);
         const c = set?.clashes.get(r.clashKey);
         if (!c) { unknown++; continue; }
         // only real changes become decisions (one event per changed clash)
         if (r.status && CLS_STATUSES.includes(r.status) && c.status !== r.status) {
           c.status = r.status;
+          markHuman(c);
           markPending(r.pairKey, c, "status", r.status);
         }
         if (r.comment != null && (c.comment || "") !== String(r.comment)) {

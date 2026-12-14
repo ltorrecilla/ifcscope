@@ -543,7 +543,7 @@ async function fetchMeshes(model, localIds, onProgress, token, refBoxes = null) 
     // NO eviction here: every mesh in this map may be needed by the
     // per-candidate loop that runs right after fetchMeshes returns.
     onProgress?.(Math.min(99, Math.round(((s + slice.length) / missing.length) * 100)));
-    await new Promise((r) => setTimeout(r, 0));
+    await yieldToHost();
   }
 
   // Always log the outcome: field diagnosis of this pipeline has been
@@ -561,6 +561,7 @@ async function fetchMeshes(model, localIds, onProgress, token, refBoxes = null) 
 // module shared by the single-thread path, the worker pool, and the
 // node harnesses, so every path runs the exact same math.
 import { verifyCandidate, CLS_WORKER_SCHEMA, KPROF, resetKernelProfile, transformedView } from "./cls-worker.js";
+import { yieldToHost } from "./cls-yield.js";
 
 // sum of per-job kernel profiles -> compact string for the run log
 function profileSummary(sum) {
@@ -568,7 +569,7 @@ function profileSummary(sum) {
   const tot = sum.regionMs + sum.probeMs + sum.sampleMs + sum.depthMs || 1;
   const pct = (v) => Math.round((v / tot) * 100);
   return `region ${pct(sum.regionMs)}% / probe ${pct(sum.probeMs)}% / sample ${pct(sum.sampleMs)}% / depth ${pct(sum.depthMs)}%` +
-    ` · ${(tot / 1000).toFixed(1)} core-s · ${sum.contacts} contacts, ${sum.sampled} sampled, ${sum.rays1 || 0} one-ray decided` +
+    ` · ${(tot / 1000).toFixed(1)} core-s · ${sum.contacts} contacts, ${sum.dups || 0} duplicates, ${sum.sampled} sampled, ${sum.rays1 || 0} one-ray decided` +
     ` · avg list A ${Math.round(sum.listA / sum.cands)} / B ${Math.round(sum.listB / sum.cands)} tris, ${Math.round(sum.triTests / sum.cands)} tri-tests/cand`;
 }
 function addProfile(sum, p) {
@@ -581,8 +582,8 @@ function addProfile(sum, p) {
 // ---------------------------------------------------------------
 // main entry: verify broad-phase candidates against triangles
 // ---------------------------------------------------------------
-export const CLS_ENGINE_VERSION = 16; // v16: depth = thickness of the overlap zone (L-shaped few-mm overlaps read as the element size); v15: penetration depth (industry definition): touching faces and flush fits no longer clash, corners count only when clearly inside, 3-ray inside test, duplicates kept; v14: candidates whose meshes a worker had evicted are re-checked instead of dropped as phantoms (missed real clashes under memory pressure); v13: calibration refs un-baked to data space (fragments getBoxes returns WORLD boxes); v12: per-pair relative transform
-export const CLS_NARROW_BUILD = "narrow v13 (BVH kernel, one-ray containment, worker pool + persistent mesh caches, relative transforms, job watchdog + worker respawn, per-pair cache trim, heap-capped main cache, reuse count)";
+export const CLS_ENGINE_VERSION = 18; // v18: duplicates found before crossings (same box + same surface): identical copies no longer read as crossing; v17: each verified clash stores its relation (crossing / embedded + inner side / duplicate); v16: depth = thickness of the overlap zone (L-shaped few-mm overlaps read as the element size); v15: penetration depth (industry definition): touching faces and flush fits no longer clash, corners count only when clearly inside, 3-ray inside test, duplicates kept; v14: candidates whose meshes a worker had evicted are re-checked instead of dropped as phantoms (missed real clashes under memory pressure); v13: calibration refs un-baked to data space (fragments getBoxes returns WORLD boxes); v12: per-pair relative transform
+export const CLS_NARROW_BUILD = "narrow v14 (background-safe yields, BVH kernel, one-ray containment, worker pool + persistent mesh caches, relative transforms, job watchdog + worker respawn, per-pair cache trim, heap-capped main cache, reuse count)";
 
 // main-thread transformed views (mirror of the worker's schema-4 views):
 // B meshes stay cached in B data space; a transformed copy per run lives
@@ -608,7 +609,7 @@ async function verifySingle(jobs, tolerance, token, applyVerdict, onProgress, la
     applyVerdict(c, verifyCandidate({ region: c.box?.min ? c.box : null, boxA: meshBox(A), boxB: meshBox(B) }, A, B, tolerance));
     if (performance.now() - lastYield > 16) {
       onProgress?.(50 + Math.round(((i + 1) / jobs.length) * 50));
-      await new Promise((r) => setTimeout(r, 0));
+      await yieldToHost();
       lastYield = performance.now();
     }
   }
@@ -991,9 +992,12 @@ export async function narrowVerify(candidates, opts = {}) {
     c.center = v.center;
     c.box = v.box;
     c.method = v.method;
+    // relation of the pair (engine v17); absent = unknown
+    if (v.relation) c.relation = v.relation; else delete c.relation;
+    if (v.inner) c.inner = v.inner; else delete c.inner;
     out.push(c);
   };
-  const markUnverified = (c) => { c.method = "box"; unverified++; out.push(c); };
+  const markUnverified = (c) => { c.method = "box"; delete c.relation; delete c.inner; unverified++; out.push(c); };
 
   const WorkerImpl = opts.WorkerImpl || (typeof Worker !== "undefined" ? Worker : null);
   const hwOk = ((typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 1) >= 3;

@@ -347,10 +347,12 @@ function emitLine(w, line, owner) {
   w.pair(11, num(line.b[0])); w.pair(21, num(line.b[1])); w.pair(31, "0.0");
 }
  
+// Flag 70: 1 = closed; 128 = linetype generation, set on polylines joined
+// from lines (S5) so dashed hidden lines run continuously across vertices.
 function emitPolyline(w, pl, owner) {
   entityHead(w, "LWPOLYLINE", pl.layer, owner, "AcDbPolyline");
   w.pair(90, pl.points.length);
-  w.pair(70, pl.closed ? 1 : 0);
+  w.pair(70, (pl.closed ? 1 : 0) | (pl.joined ? 128 : 0));
   for (const p of pl.points) {
     w.pair(10, num(p[0]));
     w.pair(20, num(p[1]));
@@ -810,6 +812,25 @@ export function _testOutput() {
     ok(countSubstr(dxf, "\r\nLWPOLYLINE\r\n") === 1, "1 LWPOLYLINE");
     ok(countSubstr(dxf, "\r\nMTEXT\r\n") === 1, "1 MTEXT");
     ok(includes(dxf, "101 Conf\\P24.56 m²"), "MTEXT lines joined by \\P");
+  }
+  {
+    // S5: joined polylines get linetype generation (128); room rings do not.
+    const dxf = drawingToDxf(makeDrawing({
+      polylines: [
+        { layer: "A-AREA", points: [[0, 0], [50, 0], [50, 50], [0, 50]], closed: true },
+        { layer: "A-WALL", points: [[0, 0], [100, 0], [100, 100]], closed: false, joined: true },
+        { layer: "A-WALL", points: [[0, 0], [9, 0], [9, 9], [0, 9]], closed: true, joined: true },
+      ],
+    }));
+    const lines = dxf.split("\r\n");
+    const flags = [];
+    for (let i = 0; i < lines.length - 1; i += 2) {
+      if (lines[i].trim() !== "0" || lines[i + 1] !== "LWPOLYLINE") continue;
+      for (let j = i + 2; j < lines.length - 1 && lines[j].trim() !== "0"; j += 2) {
+        if (lines[j].trim() === "70") { flags.push(Number(lines[j + 1])); break; }
+      }
+    }
+    ok(flags.join(",") === "1,128,129", `LWPOLYLINE flags room/open/closed joined (got ${flags.join(",")})`);
   }
   {
     // Handle uniqueness + $HANDSEED sanity (walk code/value pairs by index).

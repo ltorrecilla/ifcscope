@@ -38,7 +38,7 @@
     "use strict";
     W.liteAECO = W.liteAECO || {};
 
-    var BCF_BUILD = 5;   // 5: JPEG snapshots stored under a .png name are renamed .jpg on save; 4: merge never moves an issue: federation, models and the model header of the file win; 3: running issue number per project in <Index> (numbering, collectNumbers); 2: saveTopic (one save path for viewer, hub, meetings); photo file named by its format
+    var BCF_BUILD = 6;   // 6: merge points an edited viewpoint at its local file names (a replacement image under another name no longer lands next to the old one); 5: JPEG snapshots stored under a .png name are renamed .jpg on save; 4: merge never moves an issue: federation, models and the model header of the file win; 3: running issue number per project in <Index> (numbering, collectNumbers); 2: saveTopic (one save path for viewer, hub, meetings); photo file named by its format
     var EXTRAS = "liteaeco.json";
 
     // shared value lists (viewer, hub, meetings)
@@ -426,6 +426,27 @@
     }
 
     // ---------------- merge ----------------
+    /* An existing viewpoint taken from the local copy: the file's markup must
+     * reference the local file names too. Otherwise a replacement saved under
+     * another name (PNG over a .jpg, a foreign tool's name) lands next to the
+     * old image and the old one stays the topic image. The old file is
+     * dropped once no viewpoint references it. lv/rv: plain viewpoints. */
+    var VIEWPOINT_ORDER = ["Viewpoint", "Snapshot", "Index"];
+    function pointToLocalFiles(out, odoc, guid, lv, rv) {
+        var el = viewpointEls(odoc, out.major).filter(function (e) { return e.getAttribute("Guid") === lv.guid; })[0];
+        if (!el) return;
+        var dropped = [];
+        [["Viewpoint", "viewpoint"], ["Snapshot", "snapshot"]].forEach(function (p) {
+            var name = lv[p[1]], old = rv[p[1]];
+            if (!name || name === old || !out.files[guid + "/" + name]) return;   // same name, or nothing to point to
+            setText(odoc, el, p[0], name, VIEWPOINT_ORDER);
+            if (old) dropped.push(old);
+        });
+        if (!dropped.length) return;
+        var used = {};
+        viewpointEls(odoc, out.major).forEach(function (e) { used[text(e, "Viewpoint")] = 1; used[text(e, "Snapshot")] = 1; });
+        dropped.forEach(function (n) { if (!used[n]) delete out.files[guid + "/" + n]; });
+    }
     /* result = the remote file + what was edited locally. Fields: the local
      * value for fields in dirty. Comments: every local comment the remote
      * lacks (with its viewpoint files). Viewpoints: local files win for
@@ -453,6 +474,7 @@
             var isNew = !rv[v.guid];
             if (!isNew && !takeVps) return;
             [v.viewpoint, v.snapshot].forEach(function (n) { if (n && local.files[guid + "/" + n]) out.files[guid + "/" + n] = local.files[guid + "/" + n]; });
+            if (!isNew) pointToLocalFiles(out, odoc, guid, v, rv[v.guid]);
             if (isNew && local.major === out.major) {
                 var imp = odoc.importNode(lvEls[i], true);
                 if (out.major === 3) {

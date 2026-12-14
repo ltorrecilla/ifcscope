@@ -9,7 +9,7 @@
 //   node tools/i18n-scan.js --snippet       missing English keys as lines
 //                                           ready to paste into lang/en/...
 //   node tools/i18n-scan.js --json          machine-readable result
-//   node tools/i18n-scan.js --pseudo > lang/qa/ifc-viewer-audit.js
+//   node tools/i18n-scan.js --pseudo > lang/qa/ifcscope.js
 //                                           rebuild the [·test·] language
 //   --root <dir>   web root (default: current folder)
 //   --src a,b,c    files / folders to scan instead of the defaults
@@ -19,7 +19,7 @@
 //   id="ui-some-name"                       -> someName
 //   t("k", "English")  tt / txt / i18n / uiText("k", ...)  window.t("k", ...)
 //   ["k", "English"]                        key/text pairs (camelCase key)
-// and compares them with lang/<code>/ifc-viewer-audit.js (keys also
+// and compares them with lang/<code>/ifcscope.js (keys also
 // present in lang/<code>/global.js count as found).
 //
 // t("k", "") marks an OPTIONAL key (the caller has its own default): never
@@ -33,11 +33,11 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-const PAGE = "ifc-viewer-audit";
+const PAGE = "ifcscope";
 // scanned for keys (relative to the web root); folders are walked recursively
 // Adjust to your tree, or pass --src a,b,c. Missing entries are skipped.
 const DEFAULT_SOURCES = [
-  "tools/ifc-viewer-audit.html",
+  "tools/ifcscope.html",
   "js/webifc",
   "js/ext",
   "js/hub/hub-bcf.js",
@@ -45,6 +45,7 @@ const DEFAULT_SOURCES = [
   "js/main.js",
   "src/main.js",
   "src/dxf-wizard.js",
+  "src/section-handles.js",
 ];
 const SKIP_DIRS = new Set(["node_modules", "vendor", "dist", "lang", ".git"]);
 
@@ -140,12 +141,12 @@ if (opt("json")) {
   process.exit(0);
 }
 if (opt("pseudo")) {
-  // test language: node tools/i18n-scan.js --pseudo > lang/qa/ifc-viewer-audit.js
-  const L = ["// lang/qa/ifc-viewer-audit.js - TEST pseudo-language (not for users).",
+  // test language: node tools/i18n-scan.js --pseudo > lang/qa/ifcscope.js
+  const L = ["// lang/qa/ifcscope.js - TEST pseudo-language (not for users).",
     "// Every English text wrapped as [\u00b7text\u00b7]. In the browser console:",
     "//   loadLanguage(\"qa\", window.pageScriptPrefix)",
     "// Text on screen WITHOUT the marks is not translatable yet.",
-    "// Regenerate: node tools/i18n-scan.js --pseudo > lang/qa/ifc-viewer-audit.js",
+    "// Regenerate: node tools/i18n-scan.js --pseudo > lang/qa/ifcscope.js",
     "window.PAGE_I18N = {"];
   for (const [k, v] of Object.entries(en)) {
     if (typeof v === "function") L.push(`    ${k}: (...a) => "[\u00b7" + window.EN_PAGE.${k}(...a) + "\u00b7]",`);

@@ -14,7 +14,9 @@
 //          }
 //   out: { type:"result", schema:1, jobId,
 //          verdicts:[{ idx, keep, method?, depth?, volume?,
-//                      center?, box? }],
+//                      center?, box?, relation?, inner? }],
+//          relation: "crossing" | "embedded" | "duplicate"
+//          inner   : "a" | "b", set only for "embedded" (the contained side)
 //          computeMs, cacheReset:boolean, cachedTris }
 //   err: { type:"error", schema:1, jobId, error }
 //
@@ -26,7 +28,7 @@
 //   3. imported by node harnesses
 // ============================================================
 
-export const CLS_WORKER_SCHEMA = 6; // v6: depth = thickness of the overlap zone (fallbacks: deepest inside corner, cloud measure); v5: penetration kernel (real crossings only, corners counted only when clearly inside, 3-ray inside test, duplicates); v4: per-job relative transform (msg.transform, B -> A data space)
+export const CLS_WORKER_SCHEMA = 8; // v8: duplicates tested before crossings (same box + same surface), so identical real meshes read as duplicate, not crossing; v7: verdict carries relation (crossing / embedded / duplicate) and inner side; v6: depth = thickness of the overlap zone (fallbacks: deepest inside corner, cloud measure); v5: penetration kernel (real crossings only, corners counted only when clearly inside, 3-ray inside test, duplicates); v4: per-job relative transform (msg.transform, B -> A data space)
 
 // ---------------------------------------------------------------
 // transformed mesh views (schema 4). Repositioned models: the job
@@ -503,6 +505,42 @@ const XEPS = 1e-5; // m: a crossing must pass a plane by more than this, both si
 const SURF_EPS = 5e-4; // m: a corner is "inside" only deeper than this
 const DUP_EPS = 1e-3; // m: same box within this = duplicate candidate
 const CONTAIN_PROBES = 5; // corners tested for full containment
+const DUP_SAMPLES = 48; // points per side for the same-shape test (v8)
+
+// Same shape (schema 8): every sampled vertex and triangle centre of
+// each mesh lies within eps of the other mesh's surface. Independent of
+// triangulation, so two exports of one element match even when their
+// triangles differ. Only called when both boxes already match.
+function surfacesCoincide(A, B, eps) {
+  const onOther = (M, other) => {
+    const n = M.count;
+    const step = Math.max(1, Math.floor(n / DUP_SAMPLES));
+    const T = M.tris;
+    for (let t = 0; t < n; t += step) {
+      const o = t * 9;
+      if (distToMesh(T[o], T[o + 1], T[o + 2], other) > eps) return false;
+      const cx = (T[o] + T[o + 3] + T[o + 6]) / 3;
+      const cy = (T[o + 1] + T[o + 4] + T[o + 7]) / 3;
+      const cz = (T[o + 2] + T[o + 5] + T[o + 8]) / 3;
+      if (distToMesh(cx, cy, cz, other) > eps) return false;
+    }
+    return true;
+  };
+  return A.count > 0 && B.count > 0 && onOther(A, B) && onOther(B, A);
+}
+
+// verdict for a duplicate pair: depth = thinnest box side (the whole
+// element overlaps itself), box and centre = the shared element box
+function duplicateVerdict(b, tolerance) {
+  const dx = b.max.x - b.min.x, dy = b.max.y - b.min.y, dz = b.max.z - b.min.z;
+  const depth = Math.min(dx, dy, dz);
+  if (depth < tolerance) return { keep: false };
+  return {
+    keep: true, method: "tri", depth, volume: dx * dy * dz, relation: "duplicate",
+    center: [(b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2],
+    box: { min: { ...b.min }, max: { ...b.max } },
+  };
+}
 
 // proper crossing: each triangle straddles the other's plane by > eps
 // (metric distances), then the exact interval test. Coplanar faces and
@@ -724,7 +762,7 @@ export function overlapThickness(pts, A, B) {
 // region (BVH region filter), probe (tree-vs-tree tri-tri), sample
 // (parity-ray cloud), depth (normal projections). Counters: hits
 // tested and list sizes, to relate time to geometry density.
-export const KPROF = { regionMs: 0, probeMs: 0, sampleMs: 0, depthMs: 0, cands: 0, contacts: 0, sampled: 0, rays1: 0, triTests: 0, listA: 0, listB: 0 };
+export const KPROF = { regionMs: 0, probeMs: 0, sampleMs: 0, depthMs: 0, cands: 0, contacts: 0, sampled: 0, rays1: 0, triTests: 0, listA: 0, listB: 0, dups: 0 };
 // per-mesh attribution (v11.1): time per A key so the log can NAME the
 // meshes that eat the run instead of guessing about them
 export const KMESH = new Map(); // aKey -> { ms, cands, tris }
@@ -764,6 +802,16 @@ export function verifyCandidate(c, A, B, tolerance) {
     let e = KMESH.get(key);
     if (!e) { e = { ms: 0, cands: 0, tris: A.count, bTris: 0 }; KMESH.set(key, e); }
     e.ms += dt; e.cands++; e.bTris += B.count;
+  }
+
+  // ---- duplicates first (schema 8): same box within DUP_EPS and the
+  // same surface. Identical real meshes (curved, multi-part) still have
+  // crossing triangle pairs, so the no-contact branch below rarely saw them.
+  if (listA.length && listB.length && c.boxA && c.boxB &&
+    boxInside(c.boxA, c.boxB, DUP_EPS) && boxInside(c.boxB, c.boxA, DUP_EPS) &&
+    surfacesCoincide(A, B, DUP_EPS)) {
+    KPROF.dups++;
+    return duplicateVerdict(c.boxA, tolerance);
   }
 
   // ---- contact = REAL crossings only (v15). Two triangles count when
@@ -841,6 +889,10 @@ export function verifyCandidate(c, A, B, tolerance) {
     }
   };
 
+  // relation of the pair, stored with the clash for triage rules:
+  // surfaces cross -> "crossing"; otherwise one element sits fully
+  // inside the other -> "embedded" with the contained side in `inner`
+  let relation = "crossing", innerSide = null;
   if (contact) {
     for (const p of surfacePts) addPt(p[0], p[1], p[2]);
     sample(A, listA, B, 200);
@@ -852,18 +904,11 @@ export function verifyCandidate(c, A, B, tolerance) {
     const bInA = c.boxA && c.boxB ? boxInside(c.boxB, c.boxA, EPS) : true;
     const aInB = c.boxA && c.boxB ? boxInside(c.boxA, c.boxB, EPS) : true;
     if (!bInA && !aInB) return { keep: false };
-    // duplicates: same box within DUP_EPS and nothing crossing (identical
-    // shapes share every face, so neither rule above sees them)
+    // same box and nothing crossing, surfaces not proven equal above:
+    // kept as duplicate (pre-v8 rule, unchanged)
     if (c.boxA && c.boxB && boxInside(c.boxA, c.boxB, DUP_EPS) && boxInside(c.boxB, c.boxA, DUP_EPS)) {
-      const b = c.boxA;
-      const dx = b.max.x - b.min.x, dy = b.max.y - b.min.y, dz = b.max.z - b.min.z;
-      const depth = Math.min(dx, dy, dz);
-      if (depth < tolerance || !(listA.length && listB.length)) return { keep: false };
-      return {
-        keep: true, method: "tri", depth, volume: dx * dy * dz, duplicate: true,
-        center: [(b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2],
-        box: { min: { ...b.min }, max: { ...b.max } },
-      };
+      if (!(listA.length && listB.length)) return { keep: false };
+      return duplicateVerdict(c.boxA, tolerance);
     }
     // the inner one: up to CONTAIN_PROBES spread corners, ALL clearly inside
     const inner = bInA ? B : A, outerMesh = bInA ? A : B;
@@ -877,7 +922,9 @@ export function verifyCandidate(c, A, B, tolerance) {
       if (insideBy(inner.tris[o], inner.tris[o + 1], inner.tris[o + 2], outerMesh) <= SURF_EPS) { inside = false; break; }
     }
     if (!inside) return { keep: false };
-    const all = [...Array(Math.min(inner.count, 400)).keys()];
+    relation = "embedded";
+    innerSide = bInA ? "b" : "a";
+    const all =[...Array(Math.min(inner.count, 400)).keys()];
     sample(inner, all, outerMesh, 200);
     KPROF.sampled++;
     if (!cloud.n) return { keep: false };
@@ -921,6 +968,8 @@ export function verifyCandidate(c, A, B, tolerance) {
       volume: dx * dy * dz,
       center: [(cloud.minx + cloud.maxx) / 2, (cloud.miny + cloud.maxy) / 2, (cloud.minz + cloud.maxz) / 2],
       box: { min: { x: cloud.minx, y: cloud.miny, z: cloud.minz }, max: { x: cloud.maxx, y: cloud.maxy, z: cloud.maxz } },
+      relation,
+      ...(innerSide ? { inner: innerSide } : {}),
     };
   }
   return { keep: false };

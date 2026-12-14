@@ -21,7 +21,7 @@
 // build handshake, bootstrap warns if module versions diverge
 // v12: scoped dark interface styling and theme-safe menus.
 // v13: files renamed with hyphens (ext-*.js), no behaviour change.
-export const EXT_BUILD = 13;
+export const EXT_BUILD = 21;
 
 const SAMPLE_SIZE = 25;   // items sampled for key-candidate discovery
 const BATCH = 500;        // getItemsData chunk size for large models
